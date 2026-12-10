@@ -1,0 +1,105 @@
+# ==============================================================================
+# Ejemplo de configuración declarativa BIND9 para VM / Homelab
+# ==============================================================================
+server:
+  hostname: ns1
+  default_ttl: 3600
+  listen_on:
+    - any
+  listen_on_v6:
+    - none
+  recursion: true
+  allow_query:
+    - localhost
+    - 192.168.10.0/24
+    - 10.20.0.0/16
+  allow_recursion:
+    - localhost
+    - 192.168.10.0/24
+    - 10.20.0.0/16
+  allow_transfer:
+    - none
+  forwarders:
+    - 1.1.1.1
+    - 8.8.8.8
+  forward_mode: first        # first | only
+  dnssec_validation: auto    # auto | yes | no
+  hide_version: true
+  bind_dir: /etc/bind
+  zones_subdir: zones
+  cache_dir: /var/cache/bind
+  zone_type: master          # master | primary
+  service_name: auto         # auto | bind9 | named
+
+soa:
+  serial: auto
+  email: admin@empresa.local
+  refresh: 86400
+  retry: 7200
+  expire: 3600000
+  minimum: 3600
+
+zones:
+  - domain: empresa.local
+    ttl: 3600
+    auto_ptr: true
+    ns:
+      - name: ns1.empresa.local
+        ip: 192.168.10.10
+    records:
+      - name: "@"
+        type: A
+        value: 192.168.10.10
+      - name: gateway
+        type: A
+        value: 192.168.10.1
+      - name: app01
+        type: A
+        value: 192.168.10.20
+      - name: web
+        type: CNAME
+        value: app01
+      - name: portal
+        type: CNAME
+        value: app01.empresa.local
+      - name: mail
+        type: A
+        value: 192.168.10.30
+      - name: "@"
+        type: MX
+        priority: 10
+        value: mail.empresa.local
+      - name: "@"
+        type: TXT
+        value: "v=spf1 mx -all"
+      - name: _ldap._tcp
+        type: SRV
+        priority: 0
+        weight: 100
+        port: 389
+        value: dc01.empresa.local
+      - name: dc01
+        type: A
+        value: 192.168.10.40
+
+  - domain: lab.local
+    ttl: 600
+    auto_ptr: false
+    ns:
+      - ns1.empresa.local
+    records:
+      - name: vm01
+        type: A
+        value: 10.20.1.50
+      - name: ipv6host
+        type: AAAA
+        value: "fd00:20::50"
+
+reverse_zones:
+  - subnet: 10.20.0.0/16
+    ttl: 600
+    ns:
+      - ns1.empresa.local
+    records:
+      - ip: 10.20.1.50
+        value: vm01.lab.local

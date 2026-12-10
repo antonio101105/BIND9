@@ -1,0 +1,24 @@
+FROM debian:12
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bind9 \
+    bind9-utils \
+    dnsutils \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /var/cache/bind /var/backups /run/named \
+    && chown -R bind:bind /var/cache/bind /run/named
+
+WORKDIR /workspace
+
+COPY bind9-gen.sh /workspace/bind9-gen.sh
+COPY examples /workspace/examples
+COPY tests /workspace/tests
+
+RUN chmod +x /workspace/bind9-gen.sh /workspace/tests/*.sh
+
+EXPOSE 53/udp 53/tcp
+
+CMD ["/workspace/tests/docker_e2e.sh"]

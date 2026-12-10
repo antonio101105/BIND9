@@ -1,0 +1,11 @@
+services:
+  bind9-test:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.test
+    container_name: bind9-gen-test
+    volumes:
+      - ..:/workspace:ro
+    ports:
+      - "15353:53/udp"
+      - "15353:53/tcp"
