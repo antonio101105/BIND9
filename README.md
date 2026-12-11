@@ -38,23 +38,25 @@ Opciones del menú (cada cambio se valida con todas las reglas DNS/RFC antes de 
 
 | Opción | Acción |
 |---|---|
-| `9` | Listar zonas directas, inversas y todos sus registros con índice numérico |
-| `1` | Añadir registro (`A`, `AAAA`, `CNAME`, `MX`, `TXT`, `SRV`, `NS`, `PTR`) a una zona directa |
-| `10` | Editar un registro (los valores actuales se proponen por defecto) |
-| `11` | Eliminar un registro (con confirmación) |
-| `2` | Añadir zona directa |
-| `3` | Añadir zona inversa o registro `PTR` |
-| `12` | Editar una zona (TTL, `auto_ptr`, servidores NS) |
-| `13` | Eliminar una zona completa (con confirmación) |
-| `4` | Opciones del servidor con los valores actuales precargados: forwarders, ACLs, recursión y, opcionalmente, `listen_on`, `allow_transfer`, `rate_limit`, DNSSEC y SOA |
-| `5` | Validar (`--check`) |
-| `6` | Generar archivos en una carpeta local (`-o`) |
-| `7` | Ver diferencias con el sistema (`--diff`) |
-| `8` | Aplicar en el servidor (`--apply`); si no eres root, ofrece repetirlo con `sudo` |
-| `14` | Comprobar estado y probar resolución (`dig`) |
+| `1` | Listar zonas directas, inversas y todos sus registros con índice numérico |
+| `2` | Añadir registro (`A`, `AAAA`, `CNAME`, `MX`, `TXT`, `SRV`, `NS`, `PTR`) a una zona directa |
+| `3` | Editar un registro (los valores actuales se proponen por defecto) |
+| `4` | Eliminar un registro (con confirmación) |
+| `5` | Añadir zona directa |
+| `6` | Añadir zona inversa o registro `PTR` |
+| `7` | Editar una zona (TTL, `auto_ptr`, servidores NS) |
+| `8` | Eliminar una zona completa (con confirmación) |
+| `9` | Opciones del servidor con los valores actuales precargados: forwarders, ACLs, recursión y, opcionalmente, `listen_on`, `allow_transfer`, `rate_limit`, DNSSEC y SOA |
+| `10` | Validar (`--check`) |
+| `11` | Ver diferencias con el sistema (`--diff`) |
+| `12` | Aplicar en el servidor (`--apply`); si no eres root, ofrece repetirlo con `sudo` |
+| `13` | Comprobar estado y probar resolución (`dig`) |
+| `14` | Generar archivos en una carpeta local (`-o`) |
 | `0` | Salir |
 
 Los errores de `--check`, `--diff` o `--apply` lanzados desde el menú muestran el diagnóstico y **vuelven al menú** sin cerrar el asistente. Tras cada `--apply` se ofrece la comprobación en vivo.
+
+En las altas, dejar vacío el nombre (dominio de una zona adicional, registro, subred inversa o IP del `PTR`) y pulsar Enter cancela o termina esa alta sin perder lo ya introducido.
 
 ---
 

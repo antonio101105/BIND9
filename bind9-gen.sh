@@ -2780,7 +2780,7 @@ select_zone() {
     count="$(awk -F'\037' -v m="$mode" 'm == "any" || $2 == m { c++ } END { print c + 0 }' "$list")"
     if [ "$count" -eq 0 ]; then
         case "$mode" in
-            fwd) log_warn "No hay zonas directas. Crea una primero con la opción 2." ;;
+            fwd) log_warn "No hay zonas directas. Crea una primero con la opción 5 del menú." ;;
             rev) log_warn "No hay zonas inversas explícitas." ;;
             *)   log_warn "No hay zonas configuradas." ;;
         esac
@@ -2936,10 +2936,20 @@ prompt_record_fields() {
     local d_weight="${9:-}" d_port="${10:-}" d_ttl="${11:-}"
     local r_name r_type r_val="" r_prio="" r_weight="" r_port="" r_ttl=""
 
+    REC_CANCELLED=0
     while true; do
-        prompt_read "  Nombre del registro (ej. www, mail, @, *)" "$d_name" || return 1
+        if [ -n "$d_name" ]; then
+            prompt_read "  Nombre del registro (ej. www, mail, @, *)" "$d_name" || return 1
+        else
+            prompt_read "  Nombre del registro (ej. www, mail, @, *; Enter para terminar)" "" || return 1
+        fi
         r_name="$PROMPT_VAL"
-        [ -n "$r_name" ] || { log_warn "El nombre no puede estar vacío."; continue; }
+        if [ -z "$r_name" ]; then
+            # Solo puede quedar vacío al añadir (al editar se conserva el actual)
+            REC_CANCELLED=1
+            log_info "Sin más registros."
+            return 1
+        fi
         is_valid_owner_name "$r_name" && break
         log_warn "Nombre de registro inválido: '$r_name'"
     done
@@ -3102,8 +3112,16 @@ prompt_ptr_fields() {
     local d_ip="${3:-}" d_val="${4:-}" d_ttl="${5:-}" ask_ttl="${6:-0}"
     local p_ip p_val p_ttl=""
     while true; do
-        prompt_read "  IPv4 para PTR dentro de $rz_subnet" "$d_ip" || return 1
+        if [ -n "$d_ip" ]; then
+            prompt_read "  IPv4 para PTR dentro de $rz_subnet" "$d_ip" || return 1
+        else
+            prompt_read "  IPv4 para PTR dentro de $rz_subnet (Enter para terminar)" "" || return 1
+        fi
         p_ip="$PROMPT_VAL"
+        if [ -z "$p_ip" ]; then
+            log_info "Sin más registros PTR."
+            return 1
+        fi
         if is_valid_ipv4 "$p_ip" && ip_to_ptr_host_for_rev_zone "$p_ip" "$rev_name" >/dev/null 2>&1; then
             break
         fi
@@ -3204,12 +3222,24 @@ interactive_add_zone() {
     local ir_file="$1"
     local srv_host="${2:-ns1}"
     local def_ip="${3:-}"
+    local allow_cancel="${4:-0}"
     local domain z_ttl auto_ptr ns_name ns_ip
 
     while true; do
-        prompt_read "Nombre de dominio de la zona (ej. homelab.local)" "" || return 1
+        if [ "$allow_cancel" -eq 1 ]; then
+            prompt_read "Nombre de dominio de la zona (ej. homelab.local; Enter para cancelar)" "" || return 1
+        else
+            prompt_read "Nombre de dominio de la zona (ej. homelab.local)" "" || return 1
+        fi
         domain="${PROMPT_VAL%.}"
-        [ -n "$domain" ] || { log_warn "El dominio es obligatorio."; continue; }
+        if [ -z "$domain" ]; then
+            if [ "$allow_cancel" -eq 1 ]; then
+                log_info "Alta de zona cancelada."
+                return 1
+            fi
+            log_warn "El dominio es obligatorio."
+            continue
+        fi
         if ! is_valid_domain "$domain"; then
             log_warn "Dominio inválido: '$domain'"
             continue
@@ -3263,6 +3293,9 @@ interactive_add_zone() {
         if [ "$PROMPT_VAL" = "true" ]; then
             while true; do
                 interactive_add_record_to_zone "$ir_file" "$next_idx" "$domain" || true
+                if [ "${REC_CANCELLED:-0}" -eq 1 ]; then
+                    break
+                fi
                 if ! prompt_yes_no "¿Añadir otro registro a '$domain'?" "s"; then
                     break
                 fi
@@ -3295,7 +3328,7 @@ interactive_add_reverse_or_ptr() {
     local rz_count
     rz_count="$(ir_count "$ir_file" REVZONE)"
 
-    local rz_idx="" rz_subnet=""
+    local rz_idx="" rz_subnet="" changed=0
     if [ "$rz_count" -gt 0 ]; then
         printf '\nZonas inversas existentes:\n'
         awk -F'\037' '$1=="REVZONE" { printf("  [%s] %s\n", $2, $3) }' "$ir_file"
@@ -3310,8 +3343,12 @@ interactive_add_reverse_or_ptr() {
 
     if [ -z "$rz_idx" ]; then
         while true; do
-            prompt_read "Subred inversa (CIDR /24, /16 o /8, ej. 192.168.50.0/24)" "" || return 1
+            prompt_read "Subred inversa (CIDR /24, /16 o /8, ej. 192.168.50.0/24; Enter para cancelar)" "" || return 1
             rz_subnet="$PROMPT_VAL"
+            if [ -z "$rz_subnet" ]; then
+                log_info "Alta de zona inversa cancelada."
+                return 1
+            fi
             if is_valid_cidr "$rz_subnet" && is_valid_ipv4 "${rz_subnet%%/*}"; then
                 case "${rz_subnet#*/}" in
                     8|16|24) break ;;
@@ -3336,21 +3373,28 @@ interactive_add_reverse_or_ptr() {
         rz_idx="$(awk -F'\037' '$1=="REVZONE" { if ($2+0 > m) m = $2+0 } END { print m + 1 }' "$ir_file")"
         printf '%s\n' "$(ir_join REVZONE "$rz_idx" "$rz_subnet" "$rz_ttl")" >>"$ir_file"
         printf '%s\n' "$(ir_join REVNS "$rz_idx" "$ns_name")" >>"$ir_file"
+        changed=1
     fi
 
     local rev_name
     rev_name="$(subnet_to_rev_zone "$rz_subnet")"
 
     while true; do
-        prompt_ptr_fields "$rz_subnet" "$rev_name" || return 1
+        if ! prompt_ptr_fields "$rz_subnet" "$rev_name"; then
+            break
+        fi
         printf '%s\n' "$(ir_join REVREC "$rz_idx" "$PTR_IP" "$PTR_VAL" "")" >>"$ir_file"
+        changed=1
         log_ok "Registro PTR añadido: $PTR_IP -> $PTR_VAL"
         if ! prompt_yes_no "¿Añadir otro PTR en $rz_subnet?" "n"; then
             break
         fi
         [ "$PROMPT_VAL" = "true" ] || break
     done
-    return 0
+    if [ "$changed" -eq 1 ]; then
+        return 0
+    fi
+    return 1
 }
 
 interactive_edit_zone() {
@@ -3693,12 +3737,15 @@ interactive_wizard_new() {
     ir_add_opt "$ir_file" soa.expire 3600000
     ir_add_opt "$ir_file" soa.minimum 3600
 
+    # La primera zona es obligatoria; las adicionales se cancelan con Enter
+    # sin perder lo ya introducido.
+    interactive_add_zone "$ir_file" "$srv_host" "$DET_IP" 0 || return 1
     while true; do
-        interactive_add_zone "$ir_file" "$srv_host" "$DET_IP" || return 1
         if ! prompt_yes_no "¿Quieres añadir otra zona directa?" "n"; then
             break
         fi
         [ "$PROMPT_VAL" = "true" ] || break
+        interactive_add_zone "$ir_file" "$srv_host" "$DET_IP" 1 || true
     done
 
     if prompt_yes_no "¿Quieres añadir alguna zona inversa explícita adicional?" "n" && [ "$PROMPT_VAL" = "true" ]; then
@@ -3821,35 +3868,35 @@ interactive_menu_existing() {
     while true; do
         print_ir_summary "$ir_file"
         printf '\n¿Qué deseas hacer con %s?\n' "$target_file"
-        printf ' Zonas y registros\n'
-        printf '   9) Listar zonas y registros\n'
-        printf '   1) Añadir registro a una zona directa\n'
-        printf '  10) Editar un registro\n'
-        printf '  11) Eliminar un registro\n'
-        printf '   2) Añadir zona directa\n'
-        printf '   3) Añadir zona inversa o registro PTR\n'
-        printf '  12) Editar zona (TTL, auto_ptr, NS)\n'
-        printf '  13) Eliminar zona completa\n'
-        printf ' Servidor\n'
-        printf '   4) Opciones del servidor (forwarders, ACLs, SOA, listen_on, transferencias, rate_limit)\n'
-        printf ' Despliegue\n'
-        printf '   5) Validar configuración (--check)\n'
-        printf '   6) Generar archivos BIND9 en carpeta local (-o)\n'
-        printf '   7) Ver diferencias respecto al sistema (--diff)\n'
-        printf '   8) Aplicar en el servidor (--apply)\n'
-        printf '  14) Comprobar estado y probar resolución (dig)\n'
-        printf '   0) Salir\n'
+        printf '  Zonas y registros\n'
+        printf '    1) Listar zonas y registros\n'
+        printf '    2) Añadir registro\n'
+        printf '    3) Editar registro\n'
+        printf '    4) Eliminar registro\n'
+        printf '    5) Añadir zona directa\n'
+        printf '    6) Añadir zona inversa o registro PTR\n'
+        printf '    7) Editar zona (TTL, auto_ptr, NS)\n'
+        printf '    8) Eliminar zona\n'
+        printf '  Servidor\n'
+        printf '    9) Opciones del servidor (forwarders, ACLs, SOA y avanzadas)\n'
+        printf '  Despliegue\n'
+        printf '   10) Validar configuración (--check)\n'
+        printf '   11) Ver diferencias con el sistema (--diff)\n'
+        printf '   12) Aplicar en el servidor (--apply)\n'
+        printf '   13) Comprobar estado y resolución (dig)\n'
+        printf '   14) Generar archivos en una carpeta local (-o)\n'
+        printf '    0) Salir\n'
 
         prompt_read "Selecciona una opción" "0" || break
         local choice="$PROMPT_VAL"
         local edited
 
         case "$choice" in
-            1|2|3|4|10|11|12|13)
+            2|3|4|5|6|7|8|9)
                 cp "$ir_file" "$bak"
                 edited=1
                 case "$choice" in
-                    1)
+                    2)
                         local z_cnt
                         z_cnt="$(ir_count "$ir_file" ZONE)"
                         if select_zone "$ir_file" fwd "Número de zona [1-$z_cnt]" "1"; then
@@ -3858,18 +3905,18 @@ interactive_menu_existing() {
                             edited=0
                         fi
                         ;;
-                    2)
+                    3)  interactive_edit_record "$ir_file" || edited=0 ;;
+                    4)  interactive_delete_record "$ir_file" || edited=0 ;;
+                    5)
                         local srv_h
                         srv_h="$(ir_get_opt "$ir_file" server.hostname)"
                         ensure_detected
-                        interactive_add_zone "$ir_file" "${srv_h:-ns1}" "$DET_IP" || edited=0
+                        interactive_add_zone "$ir_file" "${srv_h:-ns1}" "$DET_IP" 1 || edited=0
                         ;;
-                    3)  interactive_add_reverse_or_ptr "$ir_file" || edited=0 ;;
-                    4)  interactive_edit_server "$ir_file" 1 || edited=0 ;;
-                    10) interactive_edit_record "$ir_file" || edited=0 ;;
-                    11) interactive_delete_record "$ir_file" || edited=0 ;;
-                    12) interactive_edit_zone "$ir_file" || edited=0 ;;
-                    13) interactive_delete_zone "$ir_file" || edited=0 ;;
+                    6)  interactive_add_reverse_or_ptr "$ir_file" || edited=0 ;;
+                    7)  interactive_edit_zone "$ir_file" || edited=0 ;;
+                    8)  interactive_delete_zone "$ir_file" || edited=0 ;;
+                    9)  interactive_edit_server "$ir_file" 1 || edited=0 ;;
                 esac
                 if [ "$edited" -eq 1 ]; then
                     commit_ir_change "$ir_file" "$target_file" "$bak" || true
@@ -3877,25 +3924,25 @@ interactive_menu_existing() {
                     cp "$bak" "$ir_file"
                 fi
                 ;;
-            9)
+            1)
                 print_zone_listing "$ir_file"
                 ;;
-            5)
+            10)
                 run_self -c "$target_file" --check || log_warn "La validación ha fallado (diagnóstico arriba). El asistente sigue abierto."
                 ;;
-            6)
+            11)
+                run_self -c "$target_file" --diff || log_warn "No se pudieron calcular las diferencias (diagnóstico arriba)."
+                ;;
+            12)
+                menu_apply "$target_file" "$ir_file" 1 || true
+                ;;
+            13)
+                menu_verify "$target_file" || true
+                ;;
+            14)
                 prompt_read "Directorio de salida" "$OUTPUT_DIR" || continue
                 OUTPUT_DIR="$PROMPT_VAL"
                 run_self -c "$target_file" -o "$OUTPUT_DIR" || log_warn "La generación ha fallado (diagnóstico arriba). El asistente sigue abierto."
-                ;;
-            7)
-                run_self -c "$target_file" --diff || log_warn "No se pudieron calcular las diferencias (diagnóstico arriba)."
-                ;;
-            8)
-                menu_apply "$target_file" "$ir_file" 1 || true
-                ;;
-            14)
-                menu_verify "$target_file" || true
                 ;;
             0)
                 break
@@ -5024,7 +5071,17 @@ main() {
 
     if [ -z "$CONFIG_FILE" ]; then
         CONFIG_FILE="$(default_config_path)"
-        [ -f "$CONFIG_FILE" ] || die "No se indicó -c y no existe el archivo de estado por defecto '$CONFIG_FILE'. Créalo con el asistente: $(basename "${SELF_PATH:-bind9-gen.sh}") -i"
+        if [ ! -f "$CONFIG_FILE" ]; then
+            # El archivo por defecto depende de ser root: la pista debe usar el mismo modo
+            local hint_cmd
+            hint_cmd="$(basename "${SELF_PATH:-bind9-gen.sh}")"
+            if is_root; then
+                hint_cmd="sudo $hint_cmd"
+            else
+                hint_cmd="$hint_cmd -i"
+            fi
+            die "No se indicó -c y no existe el archivo de estado por defecto '$CONFIG_FILE'. Créalo con el asistente: $hint_cmd"
+        fi
         log_info "Usando archivo de estado por defecto: $CONFIG_FILE"
     fi
     [ -f "$CONFIG_FILE" ] || die "No se encuentra el archivo de configuración: '$CONFIG_FILE'"

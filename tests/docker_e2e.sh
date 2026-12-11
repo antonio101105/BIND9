@@ -85,13 +85,13 @@ echo "=== 8. Añadiendo registro de forma interactiva y recargando BIND9 ==="
 WORK_CFG="/tmp/e2e_interactive.yaml"
 cp "$CFG" "$WORK_CFG"
 printf '%s\n' \
-    "1" \
+    "2" \
     "1" \
     "grafana" \
     "A" \
     "192.168.10.55" \
     "" \
-    "5" \
+    "10" \
     "0" | "$SCRIPT" -i -c "$WORK_CFG"
 
 "$SCRIPT" -c "$WORK_CFG" --apply
@@ -118,8 +118,8 @@ echo "=== 11. Asistente de primer arranque como root sin -c (estado por defecto)
 STATE_FILE="/etc/bind/bind9-gen.yaml"
 rm -f "$STATE_FILE"
 # Asistente: servidor, zona vmtest.local con 3 registros, aplicar y verificar.
-# Menú: listar (9), editar registro app -> 10.99.0.21 (10), borrar registro old (11),
-# aplicar (8) + verificar y salir (0). La zona se autoselecciona por ser la única.
+# Menú: listar (1), editar registro app -> 10.99.0.21 (3), borrar registro old (4),
+# aplicar (12) + verificar y salir (0). La zona se autoselecciona por ser la única.
 printf '%s\n' \
     "ns1" \
     "" \
@@ -154,17 +154,17 @@ printf '%s\n' \
     "n" \
     "s" \
     "s" \
-    "9" \
-    "10" \
+    "1" \
+    "3" \
     "1" \
     "" \
     "" \
     "10.99.0.21" \
     "" \
-    "11" \
+    "4" \
     "3" \
     "s" \
-    "8" \
+    "12" \
     "s" \
     "s" \
     "0" | bind9-gen

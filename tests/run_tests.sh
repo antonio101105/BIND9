@@ -371,12 +371,12 @@ assert_yaml_list_has "$INTERACTIVE_YAML" "allow_query" "192.168.50.0/24" "Asiste
 
 # 8b) Añadir un nuevo registro CNAME y generar salida desde el menú interactivo
 printf '%s\n' \
-    "1" \
+    "2" \
     "web" \
     "CNAME" \
     "app" \
     "" \
-    "6" \
+    "14" \
     "$TMP_TEST/out_interactive" \
     "0" | "$SCRIPT" -i -c "$INTERACTIVE_YAML" --skip-bind-check >"$TMP_TEST/out_8b.txt" 2>&1
 
@@ -455,7 +455,7 @@ echo "=== Test 10: Archivo de estado por defecto (sin -c) ==="
 cp "$AUTO_YAML" "$TMP_TEST/auto_before.yaml"
 if (
     cd "$WIZ9_DIR"
-    printf '%s\n' "9" "0" | PATH="$MOCK_NET:$PATH" "$SCRIPT" -i --skip-bind-check >"$TMP_TEST/out_10a.txt" 2>&1
+    printf '%s\n' "1" "0" | PATH="$MOCK_NET:$PATH" "$SCRIPT" -i --skip-bind-check >"$TMP_TEST/out_10a.txt" 2>&1
 ); then
     pass "Segunda ejecución sin -c termina con código 0"
 else
@@ -544,7 +544,7 @@ reverse_zones:
 EOF
 
 # 11a) Listar: numeración global (directas 1..F, inversas F+1..) y registros indexados
-if run_menu "$CRUD" "$TMP_TEST/out_11a.txt" "9" "0"; then pass "Opción 9 (listar) termina con código 0"; else fail "Opción 9 (listar) falló"; fi
+if run_menu "$CRUD" "$TMP_TEST/out_11a.txt" "1" "0"; then pass "Opción 1 (listar) termina con código 0"; else fail "Opción 1 (listar) falló"; fi
 assert_file_contains "$TMP_TEST/out_11a.txt" "[1] alpha.local" "Listado numera la primera zona directa como [1]"
 assert_file_contains "$TMP_TEST/out_11a.txt" "[2] beta.local" "Listado numera la segunda zona directa como [2]"
 assert_file_contains "$TMP_TEST/out_11a.txt" "[3] 10.30.0.0/24" "Listado numera la zona inversa a continuación ([3])"
@@ -553,30 +553,30 @@ assert_file_matches "$TMP_TEST/out_11a.txt" '3\) +@ +MX +mail\.alpha\.local' "Li
 assert_file_matches "$TMP_TEST/out_11a.txt" '1\) +10\.30\.0\.7 +PTR +host7\.alpha\.local' "Listado muestra los PTR de la zona inversa"
 
 # 11b) Editar el valor de un registro A (zona 1, registro 1)
-if run_menu "$CRUD" "$TMP_TEST/out_11b.txt" "10" "1" "1" "" "" "10.10.0.21" "" "0"; then pass "Editar registro A termina con código 0"; else fail "Editar registro A falló"; fi
+if run_menu "$CRUD" "$TMP_TEST/out_11b.txt" "3" "1" "1" "" "" "10.10.0.21" "" "0"; then pass "Editar registro A termina con código 0"; else fail "Editar registro A falló"; fi
 assert_file_contains "$CRUD" "value: 10.10.0.21" "Editar registro: nuevo valor A guardado"
 assert_file_not_contains "$CRUD" "value: 10.10.0.20" "Editar registro: valor A anterior eliminado"
 
 # 11c) Editar el TTL de un registro (zona 1, registro 2) y después borrarlo con "-"
-if run_menu "$CRUD" "$TMP_TEST/out_11c.txt" "10" "1" "2" "" "" "" "300" "0"; then pass "Editar TTL de registro termina con código 0"; else fail "Editar TTL de registro falló"; fi
+if run_menu "$CRUD" "$TMP_TEST/out_11c.txt" "3" "1" "2" "" "" "" "300" "0"; then pass "Editar TTL de registro termina con código 0"; else fail "Editar TTL de registro falló"; fi
 assert_file_contains "$CRUD" "ttl: 300" "Editar registro: TTL específico guardado"
 assert_file_contains "$CRUD" "value: 10.10.0.30" "Editar registro: valor precargado se conserva con Enter"
-run_menu "$CRUD" "$TMP_TEST/out_11c2.txt" "10" "1" "2" "" "" "" "-" "0" || true
+run_menu "$CRUD" "$TMP_TEST/out_11c2.txt" "3" "1" "2" "" "" "" "-" "0" || true
 assert_file_not_contains "$CRUD" "ttl: 300" "Editar registro: TTL '-' vuelve a heredar de la zona"
 
 # 11d) Eliminar un registro con confirmación (MX = registro 3 de la zona 1)
-if run_menu "$CRUD" "$TMP_TEST/out_11d.txt" "11" "1" "3" "s" "0"; then pass "Eliminar registro termina con código 0"; else fail "Eliminar registro falló"; fi
+if run_menu "$CRUD" "$TMP_TEST/out_11d.txt" "4" "1" "3" "s" "0"; then pass "Eliminar registro termina con código 0"; else fail "Eliminar registro falló"; fi
 assert_file_not_contains "$CRUD" "type: MX" "Eliminar registro confirmado lo quita del YAML"
 assert_file_contains "$CRUD" "name: mail" "Eliminar registro no afecta a los demás registros"
 
 # 11e) Eliminar cancelado con "n" conserva el registro
 cp "$CRUD" "$TMP_TEST/crud_before_11e.yaml"
-run_menu "$CRUD" "$TMP_TEST/out_11e.txt" "11" "2" "1" "n" "0" || true
+run_menu "$CRUD" "$TMP_TEST/out_11e.txt" "4" "2" "1" "n" "0" || true
 assert_file_contains "$CRUD" "name: app" "Eliminar cancelado con 'n' conserva el registro"
 assert_same_file "$TMP_TEST/crud_before_11e.yaml" "$CRUD" "Eliminar cancelado no modifica el archivo"
 
 # 11f) Editar propiedades de zona (TTL, auto_ptr, NS) de beta.local
-if run_menu "$CRUD" "$TMP_TEST/out_11f.txt" "12" "2" "900" "s" "ns1.beta.local=10.20.0.53, ns2.alpha.local" "0"; then pass "Editar zona termina con código 0"; else fail "Editar zona falló"; fi
+if run_menu "$CRUD" "$TMP_TEST/out_11f.txt" "7" "2" "900" "s" "ns1.beta.local=10.20.0.53, ns2.alpha.local" "0"; then pass "Editar zona termina con código 0"; else fail "Editar zona falló"; fi
 zone_block "$CRUD" "beta.local" >"$TMP_TEST/beta_block.yaml"
 assert_file_contains "$TMP_TEST/beta_block.yaml" "ttl: 900" "Editar zona: TTL actualizado"
 assert_file_contains "$TMP_TEST/beta_block.yaml" "auto_ptr: true" "Editar zona: auto_ptr activado"
@@ -585,13 +585,13 @@ assert_file_contains "$TMP_TEST/beta_block.yaml" "ip: 10.20.0.53" "Editar zona: 
 assert_file_contains "$TMP_TEST/beta_block.yaml" "- ns2.alpha.local" "Editar zona: segundo NS sin IP"
 
 # 11g) Editar un PTR de la zona inversa (zona 3, registro 1)
-if run_menu "$CRUD" "$TMP_TEST/out_11g.txt" "10" "3" "1" "10.30.0.8" "host8.alpha.local" "" "0"; then pass "Editar PTR termina con código 0"; else fail "Editar PTR falló"; fi
+if run_menu "$CRUD" "$TMP_TEST/out_11g.txt" "3" "3" "1" "10.30.0.8" "host8.alpha.local" "" "0"; then pass "Editar PTR termina con código 0"; else fail "Editar PTR falló"; fi
 assert_file_contains "$CRUD" "ip: 10.30.0.8" "Editar PTR: nueva IP guardada"
 assert_file_contains "$CRUD" "value: host8.alpha.local" "Editar PTR: nuevo destino guardado"
 assert_file_not_contains "$CRUD" "host7.alpha.local" "Editar PTR: destino anterior eliminado"
 
 # 11h) Eliminar una zona completa con confirmación
-if run_menu "$CRUD" "$TMP_TEST/out_11h.txt" "13" "2" "s" "0"; then pass "Eliminar zona termina con código 0"; else fail "Eliminar zona falló"; fi
+if run_menu "$CRUD" "$TMP_TEST/out_11h.txt" "8" "2" "s" "0"; then pass "Eliminar zona termina con código 0"; else fail "Eliminar zona falló"; fi
 assert_file_not_contains "$CRUD" "domain: beta.local" "Eliminar zona confirmada la quita del YAML"
 assert_file_contains "$CRUD" "domain: alpha.local" "Eliminar zona conserva las demás zonas"
 
@@ -607,7 +607,7 @@ zones:
         value: 10.40.0.20
 EOF
 cp "$SINGLE" "$TMP_TEST/single_before.yaml"
-if run_menu "$SINGLE" "$TMP_TEST/out_11i.txt" "13" "s" "0"; then pass "Intentar borrar la única zona no cierra el asistente"; else fail "Intentar borrar la única zona cerró el asistente con error"; fi
+if run_menu "$SINGLE" "$TMP_TEST/out_11i.txt" "8" "s" "0"; then pass "Intentar borrar la única zona no cierra el asistente"; else fail "Intentar borrar la única zona cerró el asistente con error"; fi
 assert_file_contains "$SINGLE" "domain: solo.local" "Se rechaza eliminar la única zona"
 assert_same_file "$TMP_TEST/single_before.yaml" "$SINGLE" "Rechazo de borrado no modifica el archivo"
 
@@ -632,28 +632,28 @@ zones:
 EOF
 
 # 12a) Enter en todo: forwarders, modo, allow_query, recursión, allow_recursion, ocultar versión, avanzadas (n)
-if run_menu "$PRE" "$TMP_TEST/out_12a.txt" "4" "" "" "" "" "" "" "" "0"; then pass "Opción 4 con Enter termina con código 0"; else fail "Opción 4 con Enter falló"; fi
-assert_yaml_list_has "$PRE" "forwarders" "9.9.9.9" "Opción 4 precarga y conserva forwarders actuales"
-assert_yaml_list_lacks "$PRE" "forwarders" "1.1.1.1" "Opción 4 no vuelve a valores fijos (1.1.1.1)"
-assert_file_contains "$PRE" "forward_mode: only" "Opción 4 conserva forward_mode actual"
-assert_yaml_list_has "$PRE" "allow_query" "10.50.0.0/16" "Opción 4 conserva allow_query actual"
-assert_yaml_list_has "$PRE" "allow_recursion" "10.50.0.0/16" "Opción 4 conserva allow_recursion actual"
+if run_menu "$PRE" "$TMP_TEST/out_12a.txt" "9" "" "" "" "" "" "" "" "0"; then pass "Opción 9 con Enter termina con código 0"; else fail "Opción 9 con Enter falló"; fi
+assert_yaml_list_has "$PRE" "forwarders" "9.9.9.9" "Opción 9 precarga y conserva forwarders actuales"
+assert_yaml_list_lacks "$PRE" "forwarders" "1.1.1.1" "Opción 9 no vuelve a valores fijos (1.1.1.1)"
+assert_file_contains "$PRE" "forward_mode: only" "Opción 9 conserva forward_mode actual"
+assert_yaml_list_has "$PRE" "allow_query" "10.50.0.0/16" "Opción 9 conserva allow_query actual"
+assert_yaml_list_has "$PRE" "allow_recursion" "10.50.0.0/16" "Opción 9 conserva allow_recursion actual"
 
 # 12b) Opciones avanzadas: listen_on, listen_on_v6, allow_transfer, rate_limit, DNSSEC, SOA
-if run_menu "$PRE" "$TMP_TEST/out_12b.txt" "4" "" "" "" "" "" "" "s" \
+if run_menu "$PRE" "$TMP_TEST/out_12b.txt" "9" "" "" "" "" "" "" "s" \
     "" "" "10.0.0.2" "15" "" "admin@x.local" "" "" "" "" "" "0"; then
-    pass "Opción 4 avanzada termina con código 0"
+    pass "Opción 9 avanzada termina con código 0"
 else
-    fail "Opción 4 avanzada falló"
+    fail "Opción 9 avanzada falló"
 fi
-assert_file_contains "$PRE" "rate_limit: 15" "Opción 4 permite definir rate_limit"
-assert_yaml_list_has "$PRE" "allow_transfer" "10.0.0.2" "Opción 4 permite editar allow_transfer"
-assert_file_contains "$PRE" "admin@x.local" "Opción 4 permite editar el correo SOA"
-assert_yaml_list_has "$PRE" "forwarders" "9.9.9.9" "Opción 4 avanzada conserva forwarders"
-assert_yaml_list_has "$PRE" "listen_on" "any" "Opción 4 avanzada conserva listen_on por defecto"
+assert_file_contains "$PRE" "rate_limit: 15" "Opción 9 permite definir rate_limit"
+assert_yaml_list_has "$PRE" "allow_transfer" "10.0.0.2" "Opción 9 permite editar allow_transfer"
+assert_file_contains "$PRE" "admin@x.local" "Opción 9 permite editar el correo SOA"
+assert_yaml_list_has "$PRE" "forwarders" "9.9.9.9" "Opción 9 avanzada conserva forwarders"
+assert_yaml_list_has "$PRE" "listen_on" "any" "Opción 9 avanzada conserva listen_on por defecto"
 
 # 12c) "-" en rate_limit lo desactiva (se elimina del archivo)
-run_menu "$PRE" "$TMP_TEST/out_12c.txt" "4" "" "" "" "" "" "" "s" \
+run_menu "$PRE" "$TMP_TEST/out_12c.txt" "9" "" "" "" "" "" "" "s" \
     "" "" "" "-" "" "" "" "" "" "" "" "0" || true
 assert_file_not_contains "$PRE" "rate_limit" "rate_limit '-' lo elimina de la configuración"
 assert_yaml_list_has "$PRE" "allow_transfer" "10.0.0.2" "allow_transfer precargado se conserva con Enter"
@@ -681,7 +681,7 @@ make_exec "$MOCK_CHECKFAIL/named-checkzone" <<'EOF'
 echo "zone error simulated" >&2
 exit 1
 EOF
-if printf '%s\n' "5" "9" "0" | PATH="$MOCK_CHECKFAIL:$PATH" "$SCRIPT" -i -c "$ERRCFG" >"$TMP_TEST/out_13a.txt" 2>&1; then
+if printf '%s\n' "10" "1" "0" | PATH="$MOCK_CHECKFAIL:$PATH" "$SCRIPT" -i -c "$ERRCFG" >"$TMP_TEST/out_13a.txt" 2>&1; then
     pass "Fallo de --check desde el menú no cierra el asistente (exit 0)"
 else
     fail "Fallo de --check desde el menú cerró el asistente con error"
@@ -691,7 +691,7 @@ assert_file_matches "$TMP_TEST/out_13a.txt" '1\) +www +A +10\.50\.0\.20' "Tras e
 
 # 13b) Cambio inválido (NS duplicado) se descarta sin tocar el archivo
 cp "$ERRCFG" "$TMP_TEST/errors_before.yaml"
-if run_menu "$ERRCFG" "$TMP_TEST/out_13b.txt" "12" "" "" "ns1.a.local, ns1.a.local" "0"; then
+if run_menu "$ERRCFG" "$TMP_TEST/out_13b.txt" "7" "" "" "ns1.a.local, ns1.a.local" "0"; then
     pass "Cambio inválido no cierra el asistente (exit 0)"
 else
     fail "Cambio inválido cerró el asistente con error"
@@ -725,7 +725,7 @@ EOF
 TMP_ABS="$(cd "$TMP_TEST" && pwd)"
 if (
     cd "$TMP_TEST"
-    printf '%s\n' "8" "s" "s" "n" "0" | PATH="$MOCK_SUDO:$PATH" "$SCRIPT" -i -c cfg13c.yaml --skip-bind-check >"$TMP_TEST/out_13c.txt" 2>&1
+    printf '%s\n' "12" "s" "s" "n" "0" | PATH="$MOCK_SUDO:$PATH" "$SCRIPT" -i -c cfg13c.yaml --skip-bind-check >"$TMP_TEST/out_13c.txt" 2>&1
 ); then
     pass "--apply sin root desde el menú no cierra el asistente"
 else
@@ -967,6 +967,53 @@ fi
 assert_file_contains "$BOOT_LOG" "ufw allow 53/tcp" "--bootstrap abre 53/tcp en ufw"
 assert_file_contains "$BOOT_LOG" "ufw allow 53/udp" "--bootstrap abre 53/udp en ufw"
 assert_file_contains "$BOOT_LOG" "systemctl enable --now named" "--bootstrap habilita y arranca named"
+
+echo "=== Test 16: Enter en blanco cancela altas opcionales sin perder lo introducido ==="
+# Reproduce un caso real: tras crear la primera zona se contesta "s" a otra zona por
+# error. Antes no había forma de salir sin Ctrl+C (y se perdía todo el asistente).
+CFG16="$TMP_TEST/cfg16.yaml"
+if printf '%s\n' \
+    "antonio.local" "" "" "" "" "" "" \
+    "antonio" \
+    "antonio.local" "" "" "antonio.local" "172.16.0.10" "" \
+    "www.antonio.local" "" "172.16.0.20" "" "" \
+    "m1.antonio.local" "" "172.16.0.11" "" "" \
+    "" \
+    "s" "" \
+    "n" "n" "0" | PATH="$MOCK_NONROOT:$PATH" "$SCRIPT" -i -c "$CFG16" --skip-bind-check >"$TMP_TEST/out_16a.txt" 2>&1; then
+    pass "Asistente termina con código 0 tras cancelar la zona adicional"
+else
+    fail "Asistente falló al cancelar la zona adicional (ver $TMP_TEST/out_16a.txt)"
+fi
+assert_file_contains "$TMP_TEST/out_16a.txt" "Alta de zona cancelada" "Enter en blanco cancela la zona adicional del asistente"
+assert_file_not_contains "$TMP_TEST/out_16a.txt" "El dominio es obligatorio" "La zona adicional no obliga a escribir un dominio"
+assert_file_contains "$TMP_TEST/out_16a.txt" "Sin más registros" "Enter en blanco en el nombre termina la lista de registros"
+assert_file_contains "$CFG16" "domain: antonio.local" "La primera zona se guarda tras cancelar la adicional"
+assert_file_contains "$CFG16" "value: 172.16.0.11" "Los registros introducidos se conservan"
+if [ "$(grep -c -- '- domain:' "$CFG16" 2>/dev/null)" = "1" ]; then
+    pass "La zona cancelada no se añade al archivo"
+else
+    fail "El archivo debería tener exactamente una zona"
+fi
+
+# En el menú, Enter en blanco cancela añadir zona, registro y zona inversa
+cp "$CFG16" "$TMP_TEST/cfg16.orig"
+if run_menu "$CFG16" "$TMP_TEST/out_16b.txt" "5" "" "2" "" "6" "" "0"; then
+    pass "Menú sigue abierto tras cancelar altas con Enter"
+else
+    fail "Menú terminó con error al cancelar altas (ver $TMP_TEST/out_16b.txt)"
+fi
+assert_same_file "$TMP_TEST/cfg16.orig" "$CFG16" "Cancelar altas desde el menú no modifica el archivo"
+assert_file_contains "$TMP_TEST/out_16b.txt" "Alta de zona inversa cancelada" "Enter en blanco cancela la zona inversa del menú"
+
+# La pista de --verify sin archivo de estado indica sudo cuando se ejecuta como root
+mkdir -p "$TMP_TEST/etc16"
+if BIND9GEN_ETC_DIR="$TMP_TEST/etc16" PATH="$MOCK_ROOT:$PATH" "$SCRIPT" --verify >"$TMP_TEST/out_16c.txt" 2>&1; then
+    fail "--verify sin archivo de estado debería fallar"
+else
+    pass "--verify sin archivo de estado falla de forma controlada"
+fi
+assert_file_contains "$TMP_TEST/out_16c.txt" "Créalo con el asistente: sudo " "La pista para root indica ejecutar el asistente con sudo"
 
 echo "----------------------------------------------"
 printf 'Resumen: %d pasadas, %d fallidas\n' "$PASS" "$FAIL"
