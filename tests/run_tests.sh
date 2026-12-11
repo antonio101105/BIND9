@@ -1057,6 +1057,78 @@ fi
 assert_yaml_list_lacks "$TMP_TEST/wiz17b/dns_config.yaml" "allow_query" "10.0.0.0/16" "BIND9GEN_CLIENT_NETS vacío no añade redes extra"
 assert_yaml_list_has "$TMP_TEST/wiz17b/dns_config.yaml" "allow_query" "10.77.0.0/24" "BIND9GEN_CLIENT_NETS vacío conserva la red detectada"
 
+echo "=== Test 18: Zonas con varios NS (una línea por NS y glue de cada uno) ==="
+MULTI_NS="$TMP_TEST/multi_ns.yaml"
+cat >"$MULTI_NS" <<'EOF'
+server:
+  hostname: ns1
+  allow_query: [localhost]
+soa:
+  email: admin@multi.local
+zones:
+  - domain: multi.local
+    auto_ptr: true
+    ns:
+      - name: ns1.multi.local
+        ip: 10.9.0.1
+      - name: ns2.multi.local
+        ip: 10.9.0.2
+      - name: ns3.otro.local
+    records:
+      - name: www
+        type: A
+        value: 10.9.0.10
+reverse_zones:
+  - subnet: 10.9.0.0/24
+    ns: [ns1.multi.local, ns2.multi.local]
+EOF
+if "$SCRIPT" -c "$MULTI_NS" -o "$TMP_TEST/out_multi_ns" --skip-bind-check -q >"$TMP_TEST/out_18.txt" 2>&1; then
+    pass "Generación con varios NS termina con código 0"
+else
+    fail "Generación con varios NS falló (ver $TMP_TEST/out_18.txt)"
+fi
+MULTI_DB="$TMP_TEST/out_multi_ns/zones/db.multi.local"
+MULTI_REV="$TMP_TEST/out_multi_ns/zones/db.0.9.10.in-addr.arpa"
+assert_file_matches "$MULTI_DB" '^@ +IN +NS +ns1\.multi\.local\.$' "Primer NS en su propia línea"
+assert_file_matches "$MULTI_DB" '^@ +IN +NS +ns2\.multi\.local\.$' "Segundo NS en su propia línea"
+assert_file_matches "$MULTI_DB" '^@ +IN +NS +ns3\.otro\.local\.$' "NS externo en su propia línea"
+assert_file_matches "$MULTI_DB" '^ns1 +IN +A +10\.9\.0\.1$' "Glue del primer NS"
+assert_file_matches "$MULTI_DB" '^ns2 +IN +A +10\.9\.0\.2$' "Glue del segundo NS (antes se perdía)"
+assert_file_not_contains "$MULTI_DB" ".@" "Ningún NS queda pegado a otro en la misma línea"
+assert_file_matches "$MULTI_REV" '^@ +IN +NS +ns2\.multi\.local\.$' "Zona inversa: segundo NS en su propia línea"
+assert_file_matches "$MULTI_REV" '^2 +IN +PTR +ns2\.multi\.local\.$' "PTR automático del glue del segundo NS"
+if [ "$REAL_BIND" -eq 1 ]; then
+    if "$SCRIPT" -c "$MULTI_NS" --check -q >"$TMP_TEST/out_18_check.txt" 2>&1; then
+        pass "named-checkzone real acepta la zona con varios NS"
+    else
+        fail "named-checkzone real rechaza la zona con varios NS (ver $TMP_TEST/out_18_check.txt)"
+    fi
+fi
+
+echo "=== Test 19: Validación de rutas del servidor (bind_dir, cache_dir, zones_subdir) ==="
+path_cfg() {
+    printf 'server:\n  hostname: ns1\n%s\nzones:\n  - domain: a.local\n' "$2" >"$TMP_TEST/path_$1.yaml"
+    printf '%s' "$TMP_TEST/path_$1.yaml"
+}
+assert_fails "bind_dir con comillas (inyección en named.conf) se rechaza" \
+    "$SCRIPT" -c "$(path_cfg quote '  bind_dir: "/etc/bind\"; include \"/tmp/x"')" --lint
+assert_fails "bind_dir relativo se rechaza" "$SCRIPT" -c "$(path_cfg rel '  bind_dir: etc/bind')" --lint
+assert_fails "bind_dir con '..' se rechaza" "$SCRIPT" -c "$(path_cfg dotdot '  bind_dir: /etc/../tmp')" --lint
+assert_fails "cache_dir relativo se rechaza" "$SCRIPT" -c "$(path_cfg cache '  cache_dir: var/cache')" --lint
+assert_fails "zones_subdir absoluto se rechaza" "$SCRIPT" -c "$(path_cfg zabs '  zones_subdir: /zones')" --lint
+assert_fails "zones_subdir que sale con '..' se rechaza" "$SCRIPT" -c "$(path_cfg zup '  zones_subdir: ../fuera')" --lint
+assert_fails "zones_subdir vacío se rechaza" "$SCRIPT" -c "$(path_cfg zempty '  zones_subdir: ""')" --lint
+assert_fails "zones_subdir con barra invertida se rechaza" "$SCRIPT" -c "$(path_cfg zbs '  zones_subdir: "zo\\\\nes"')" --lint
+if "$SCRIPT" -c "$(path_cfg ok '  bind_dir: /etc/bind/
+  cache_dir: /var/cache/bind/
+  zones_subdir: zonas/internas')" --lint >"$TMP_TEST/out_19.txt" 2>&1; then
+    pass "Rutas válidas (barra final y subdirectorio anidado) se aceptan"
+else
+    fail "Rutas válidas rechazadas (ver $TMP_TEST/out_19.txt)"
+fi
+"$SCRIPT" -c "$(path_cfg quote '  bind_dir: "/etc/bind\"; include \"/tmp/x"')" --lint >"$TMP_TEST/out_19b.txt" 2>&1 || true
+assert_file_contains "$TMP_TEST/out_19b.txt" "server.bind_dir contiene un carácter no permitido" "El error indica qué opción y por qué"
+
 echo "----------------------------------------------"
 printf 'Resumen: %d pasadas, %d fallidas\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

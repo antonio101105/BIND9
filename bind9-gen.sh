@@ -1209,7 +1209,39 @@ EOF
     done <"$ir_file"
 }
 
+# Las rutas del servidor acaban entre comillas en named.conf y en comandos de copia:
+# se rechazan comillas, barras invertidas y saltos de línea (podrían inyectar
+# directivas en named.conf) y componentes vacíos, "." o ".." (salirse del directorio).
+validate_relative_path() {
+    local label="$1" path="$2" shown="${3:-$2}" char
+    case "/$path/" in
+        *//*|*/../*|*/./*) die "$label contiene un componente de ruta inválido (vacío, '.' o '..'): '$shown'" ;;
+    esac
+    for char in '"' '\' $'\n' $'\r' "$IR_SEP"; do
+        case "$path" in
+            *"$char"*) die "$label contiene un carácter no permitido (comillas, barra invertida o salto de línea)." ;;
+        esac
+    done
+}
+
+validate_absolute_path() {
+    local label="$1" path="$2"
+    case "$path" in
+        /*) ;;
+        *) die "$label debe ser una ruta absoluta (recibido: '$path')." ;;
+    esac
+    validate_relative_path "$label" "${path#/}" "$path"
+}
+
 validate_global_options() {
+    SRV_CACHE_DIR="${SRV_CACHE_DIR%/}"
+    SRV_ZONES_SUBDIR="${SRV_ZONES_SUBDIR%/}"
+    validate_absolute_path server.bind_dir "$SRV_BIND_DIR"
+    validate_absolute_path server.cache_dir "$SRV_CACHE_DIR"
+    case "$SRV_ZONES_SUBDIR" in
+        /*) die "server.zones_subdir debe ser una ruta relativa a server.bind_dir (recibido: '$SRV_ZONES_SUBDIR')." ;;
+    esac
+    validate_relative_path server.zones_subdir "$SRV_ZONES_SUBDIR"
     is_valid_uint "$SRV_DEFAULT_TTL" && [ "$SRV_DEFAULT_TTL" -gt 0 ] || die "server.default_ttl debe ser entero > 0 (recibido: '$SRV_DEFAULT_TTL')."
     SRV_RECURSION="$(normalize_bool "$SRV_RECURSION")" || die "server.recursion debe ser booleano (true/false)."
     SRV_HIDE_VERSION="$(normalize_bool "$SRV_HIDE_VERSION")" || die "server.hide_version debe ser booleano (true/false)."
@@ -1431,17 +1463,17 @@ process_forward_zones() {
                 *" $ns_fqdn "*) die "Servidor NS duplicado en '$domain': '$ns_fqdn'" ;;
             esac
             seen_ns="$seen_ns $ns_fqdn"
-            ns_lines="${ns_lines}$(printf '@       IN      NS      %s\n' "$ns_fqdn")"
+            ns_lines="${ns_lines}${ns_lines:+$'\n'}$(printf '@       IN      NS      %s\n' "$ns_fqdn")"
 
             if [ -n "$ns_ip" ]; then
                 is_valid_ipv4 "$ns_ip" || die "IP inválida para NS '$ns_name' en '$domain': '$ns_ip'"
                 case "$ns_fqdn" in
                     *."$domain".)
                         local rel_ns="${ns_fqdn%."$domain".}"
-                        glue_a_lines="${glue_a_lines}$(printf '%s%s%s%s%s\n' "$rel_ns" "$IR_SEP" "$ns_ip" "$IR_SEP" "$ns_fqdn")"
+                        glue_a_lines="${glue_a_lines}${glue_a_lines:+$'\n'}$(printf '%s%s%s%s%s\n' "$rel_ns" "$IR_SEP" "$ns_ip" "$IR_SEP" "$ns_fqdn")"
                         ;;
                     "$domain".)
-                        glue_a_lines="${glue_a_lines}$(printf '@%s%s%s%s\n' "$IR_SEP" "$ns_ip" "$IR_SEP" "$ns_fqdn")"
+                        glue_a_lines="${glue_a_lines}${glue_a_lines:+$'\n'}$(printf '@%s%s%s%s\n' "$IR_SEP" "$ns_ip" "$IR_SEP" "$ns_fqdn")"
                         ;;
                 esac
             fi
@@ -1562,7 +1594,7 @@ process_forward_zones() {
                     if grep -Fxq "$g_owner" "$owners_cname"; then
                         die "Conflicto DNS en '$domain': el NS '$g_owner' coincide con un CNAME."
                     fi
-                    glue_out="${glue_out}$(printf '%-23s IN      %-7s %s\n' "$g_owner" "A" "$g_ip")"
+                    glue_out="${glue_out}${glue_out:+$'\n'}$(printf '%-23s IN      %-7s %s\n' "$g_owner" "A" "$g_ip")"
                 fi
                 if [ "$auto_ptr" = "true" ]; then
                     register_auto_ptr "$g_ip" "$g_fqdn" "0"
@@ -1688,7 +1720,7 @@ process_reverse_zones() {
                 local fqdn_ns
                 fqdn_ns="$(normalize_fqdn_target "$ns_raw" "$primary_domain")"
                 [ -n "$first_ns" ] || first_ns="$fqdn_ns"
-                rev_ns_list="${rev_ns_list}$(printf '@       IN      NS      %s\n' "$fqdn_ns")"
+                rev_ns_list="${rev_ns_list}${rev_ns_list:+$'\n'}$(printf '@       IN      NS      %s\n' "$fqdn_ns")"
             done <"$WORK_DIR/revns.ir"
         fi
         if [ -z "$rev_ns_list" ]; then
