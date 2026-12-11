@@ -16,21 +16,48 @@
 
 set -euo pipefail
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 IR_SEP="$(printf '\037')"
 
 # Valores por defecto de CLI
 CONFIG_FILE=""
 OUTPUT_DIR="./out"
-MODE="generate" # generate | check | diff | apply | init
+MODE="generate" # generate | check | diff | apply | init | interactive | verify
+MODE_EXPLICIT=0
 NO_BACKUP=0
 OVERWRITE_MAIN_CONF=0
 SKIP_BIND_CHECK=0
 VERBOSE=0
 QUIET=0
+ASSUME_YES=0
+DO_INSTALL=0
+DO_BOOTSTRAP=0
+
+# Servidor DNS consultado por --verify
+VERIFY_SERVER="${BIND9GEN_DNS_SERVER:-127.0.0.1}"
 
 # Directorio temporal de trabajo
 WORK_DIR=""
+
+# Ruta absoluta de este script: las acciones del menú (--check, --diff, --apply,
+# --verify) se ejecutan en un proceso hijo para que un error no cierre el asistente.
+BASH_BIN="${BASH:-bash}"
+SELF_PATH=""
+resolve_self_path() {
+    local p="$1"
+    case "$p" in
+        */*) ;;
+        *)
+            if [ ! -f "$p" ]; then
+                p="$(command -v "$p" 2>/dev/null || true)"
+            fi
+            ;;
+    esac
+    if [ -n "$p" ] && [ -f "$p" ]; then
+        SELF_PATH="$(cd "$(dirname "$p")" && pwd)/$(basename "$p")"
+    fi
+}
+resolve_self_path "$0"
 
 # ------------------------------------------------------------------------------
 # Utilidades de salida y limpieza
@@ -86,14 +113,25 @@ Uso: bind9-gen.sh [OPCIONES]
 
 Generador declarativo de configuración BIND9 (Infraestructura como Código).
 
-Opciones:
-  -i, --interactive         Modo interactivo para crear/editar configuración y desplegar
+Puesta en marcha (una sola vez por máquina):
+      --install             Instala este script como comando global (/usr/local/bin/bind9-gen)
+      --bootstrap           Prepara el servidor: instala BIND9 si falta (apt/dnf/yum), abre
+                            53/tcp y 53/udp en ufw/firewalld y habilita el servicio named/bind9
+  -y, --yes                 Responde "sí" a las preguntas de --install / --bootstrap
+
+Configuración:
+  -i, --interactive         Asistente interactivo: pide todo lo necesario, guarda el estado y
+                            permite listar/añadir/editar/borrar zonas y registros y desplegar
                             (también se activa si se ejecuta sin argumentos)
-  -c, --config <archivo>    Archivo de configuración YAML o JSON
+  -c, --config <archivo>    Archivo de configuración YAML o JSON. Sin -c se usa el archivo de
+                            estado por defecto: /etc/bind/bind9-gen.yaml (root) o ./dns_config.yaml
   -o, --output <directorio> Directorio de salida local (por defecto: ./out)
       --check               Genera en temporal y valida sintaxis + BIND9 sin escribir en salida
       --diff                Muestra diferencias entre la configuración generada y el sistema (/etc/bind)
       --apply               Valida, hace backup y despliega en el sistema (requiere root)
+      --verify              Comprueba servicio, puerto 53 y resolución (dig @127.0.0.1) de todos
+                            los registros configurados, mostrando OK/FAIL
+      --lint                Valida solo el archivo (sintaxis y reglas DNS) sin usar BIND9 ni root
       --init [archivo]      Crea una plantilla inicial dns_config.yaml (o ruta indicada)
       --no-backup           No crear backup en --apply (no recomendado)
       --overwrite-main-conf Sobrescribir también named.conf principal en --apply
@@ -104,6 +142,9 @@ Opciones:
       --version             Muestra la versión del script
 
 Ejemplos:
+  sudo ./bind9-gen.sh --install --bootstrap   # una sola vez en la VM
+  sudo bind9-gen                              # asistente: pregunta todo, aplica y verifica
+  sudo bind9-gen --verify
   bind9-gen.sh -i
   bind9-gen.sh -i -c dns_config.yaml
   bind9-gen.sh --init dns_config.yaml
@@ -1800,8 +1841,23 @@ validate_with_bind() {
     log_info "Validando configuración global con named-checkconf -z..."
     local check_out
     if ! check_out="$(named-checkconf -z -t "$chroot_dir" "$SRV_BIND_DIR/named.conf" 2>&1)"; then
-        printf '%s\n' "$check_out" >&2
-        die "Error de validación en named-checkconf."
+        # Sin root no se puede hacer chroot (-t): validar una copia con rutas reescritas
+        if ! is_root && printf '%s\n' "$check_out" | awk '/chroot/ { f = 1 } END { exit !f }'; then
+            local nr_dir="$WORK_DIR/bind_nonroot" nr_f
+            mkdir -p "$nr_dir"
+            cp -R "$stage_bind"/. "$nr_dir/"
+            for nr_f in "$nr_dir/named.conf" "$nr_dir/named.conf.local"; do
+                sed "s#\"$SRV_BIND_DIR/#\"$nr_dir/#g" "$nr_f" >"$nr_f.tmp" && mv "$nr_f.tmp" "$nr_f"
+            done
+            log_info "Sin permisos de root para chroot: validando con named-checkconf sobre una copia temporal..."
+            if ! check_out="$(named-checkconf "$nr_dir/named.conf" 2>&1)"; then
+                printf '%s\n' "$check_out" >&2
+                die "Error de validación en named-checkconf."
+            fi
+        else
+            printf '%s\n' "$check_out" >&2
+            die "Error de validación en named-checkconf."
+        fi
     fi
     log_debug "$check_out"
     log_ok "named-checkconf superado correctamente."
@@ -1858,11 +1914,14 @@ detect_bind_service() {
         return 0
     fi
     if command -v systemctl >/dev/null 2>&1; then
-        if systemctl list-unit-files 2>/dev/null | grep -q '^named\.service'; then
+        # awk lee toda la salida: con pipefail, 'grep -q' podía dar falsos negativos (SIGPIPE)
+        local units
+        units="$(systemctl list-unit-files 2>/dev/null || true)"
+        if printf '%s\n' "$units" | awk '$1 == "named.service" { f = 1 } END { exit !f }'; then
             printf 'named'
             return 0
         fi
-        if systemctl list-unit-files 2>/dev/null | grep -q '^bind9\.service'; then
+        if printf '%s\n' "$units" | awk '$1 == "bind9.service" { f = 1 } END { exit !f }'; then
             printf 'bind9'
             return 0
         fi
@@ -1952,6 +2011,10 @@ apply_to_system() {
     if [ -n "$bind_group" ] && [ "$(id -u)" -eq 0 ]; then
         chown -R "root:$bind_group" "$target_bind/$SRV_ZONES_SUBDIR"
         chgrp "$bind_group" "$target_bind/named.conf.options" "$target_bind/named.conf.local"
+    fi
+    # RHEL/Rocky con SELinux: restaurar contextos de los archivos copiados
+    if command -v restorecon >/dev/null 2>&1; then
+        restorecon -R "$target_bind" >/dev/null 2>&1 || true
     fi
 
     local svc
@@ -2263,32 +2326,281 @@ PYEOF
     fi
 }
 
+# ------------------------------------------------------------------------------
+# Ejecución aislada: los errores del modo interactivo no cierran el asistente
+# ------------------------------------------------------------------------------
+abs_path() {
+    case "$1" in
+        /*) printf '%s' "$1" ;;
+        *) printf '%s/%s' "$(pwd)" "${1#./}" ;;
+    esac
+}
+
+is_root() {
+    [ "$(id -u 2>/dev/null || printf '1')" = "0" ]
+}
+
+child_flags() {
+    local f=""
+    if [ "$SKIP_BIND_CHECK" -eq 1 ]; then f="$f --skip-bind-check"; fi
+    if [ "$NO_BACKUP" -eq 1 ]; then f="$f --no-backup"; fi
+    if [ "$OVERWRITE_MAIN_CONF" -eq 1 ]; then f="$f --overwrite-main-conf"; fi
+    if [ "$VERBOSE" -eq 1 ]; then f="$f -v"; fi
+    if [ "$QUIET" -eq 1 ]; then f="$f -q"; fi
+    printf '%s' "$f"
+}
+
+# Ejecuta este mismo script en un proceso hijo con los flags globales actuales.
+# Un 'die' dentro del hijo solo termina ese proceso: el asistente muestra el
+# diagnóstico y vuelve al menú. Con --sudo como primer argumento usa sudo.
+run_self() {
+    local use_sudo=0
+    if [ "${1:-}" = "--sudo" ]; then
+        use_sudo=1
+        shift
+    fi
+    if [ -z "$SELF_PATH" ]; then
+        log_err "No se puede localizar el propio script para ejecutar la acción de forma aislada."
+        return 1
+    fi
+    # shellcheck disable=SC2046
+    set -- "$@" $(child_flags)
+    if [ "$use_sudo" -eq 1 ]; then
+        sudo "$BASH_BIN" "$SELF_PATH" "$@"
+    else
+        "$BASH_BIN" "$SELF_PATH" "$@"
+    fi
+}
+
+# Valida un archivo de configuración generando todo en un proceso hijo
+# (sintaxis + reglas DNS/RFC). Devuelve 1 y muestra el error si no es válido.
+validate_config_file() {
+    local cfg="$1"
+    local out="$WORK_DIR/validate.log"
+    if [ -z "$SELF_PATH" ]; then
+        # Sin ruta al script (p. ej. ejecutado desde stdin): validación en subshell
+        (
+            WORK_DIR="$WORK_DIR/validate_inline"
+            rm -rf "$WORK_DIR"
+            mkdir -p "$WORK_DIR"
+            init_defaults
+            parse_config_to_ir "$cfg" "$WORK_DIR/v.ir"
+            load_ir "$WORK_DIR/v.ir"
+            validate_global_options
+            generate_all "$WORK_DIR/stage"
+        )
+        return $?
+    fi
+    if "$BASH_BIN" "$SELF_PATH" -c "$cfg" --lint -q >"$out" 2>&1; then
+        return 0
+    fi
+    if awk '/\[ERR\]|ERROR/ { f = 1 } END { exit !f }' "$out"; then
+        awk '/\[ERR\]|ERROR/' "$out" >&2
+    else
+        cat "$out" >&2
+    fi
+    return 1
+}
+
+# ------------------------------------------------------------------------------
+# Serialización segura del estado (IR -> YAML/JSON validado)
+# ------------------------------------------------------------------------------
+write_ir_to_config_file() {
+    local ir_file="$1"
+    local target="$2"
+    case "$(to_lower "$target")" in
+        *.json) write_ir_to_json "$ir_file" "$target" ;;
+        *)      write_ir_to_yaml "$ir_file" "$target" ;;
+    esac
+}
+
 save_ir_to_config() {
     local ir_file="$1"
     local target="$2"
-    local tmp_cfg="$WORK_DIR/candidate_cfg"
-
-    # Validar antes de sobreescribir el archivo real del usuario
-    local save_work="$WORK_DIR"
-    local validate_dir="$WORK_DIR/validate_save"
-    rm -rf "$validate_dir"
-    mkdir -p "$validate_dir"
-
-    WORK_DIR="$validate_dir"
-    init_defaults
-    load_ir "$ir_file"
-    validate_global_options
-    generate_all "$validate_dir/stage"
-    WORK_DIR="$save_work"
-
+    local cand="$WORK_DIR/candidate_cfg"
     case "$(to_lower "$target")" in
-        *.json) write_ir_to_json "$ir_file" "$tmp_cfg" ;;
-        *)      write_ir_to_yaml "$ir_file" "$tmp_cfg" ;;
+        *.json) cand="$cand.json" ;;
+        *)      cand="$cand.yaml" ;;
     esac
-    cp "$tmp_cfg" "$target"
+
+    # Validar antes de sobrescribir el archivo real del usuario
+    write_ir_to_config_file "$ir_file" "$cand" || return 1
+    validate_config_file "$cand" || return 1
+
+    local parent
+    parent="$(dirname "$target")"
+    if [ ! -d "$parent" ]; then
+        mkdir -p "$parent" || return 1
+    fi
+    cp "$cand" "$target" || return 1
     log_ok "Configuración guardada en '$target'."
+    return 0
 }
 
+# Guarda el IR editado; si el resultado no es válido descarta el cambio y
+# restaura el IR anterior sin cerrar el asistente.
+commit_ir_change() {
+    local ir_file="$1"
+    local target_file="$2"
+    local backup="$3"
+    if save_ir_to_config "$ir_file" "$target_file"; then
+        local fresh="$WORK_DIR/reload.ir"
+        if parse_config_to_ir "$target_file" "$fresh"; then
+            mv "$fresh" "$ir_file"
+        fi
+        return 0
+    fi
+    log_warn "Cambio descartado: la configuración resultante no es válida. '$target_file' no se ha modificado."
+    cp "$backup" "$ir_file"
+    return 1
+}
+
+# ------------------------------------------------------------------------------
+# Utilidades del IR (representación intermedia separada por \037)
+# ------------------------------------------------------------------------------
+ir_join() {
+    local out="$1"
+    local f
+    shift
+    for f in "$@"; do
+        out="${out}${IR_SEP}${f}"
+    done
+    printf '%s' "$out"
+}
+
+ir_add_opt() {
+    printf '%s\n' "$(ir_join OPT "$2" "$3")" >>"$1"
+}
+
+ir_add_list() {
+    local ir_file="$1"
+    local key="$2"
+    local item
+    shift 2
+    for item in "$@"; do
+        printf '%s\n' "$(ir_join OPTLIST "$key" "$item")" >>"$ir_file"
+    done
+}
+
+ir_get_opt() {
+    awk -F'\037' -v k="$2" '$1 == "OPT" && $2 == k { v = $3; f = 1 } END { if (f) print v }' "$1"
+}
+
+ir_get_list_csv() {
+    awk -F'\037' -v k="$2" '$1 == "OPTLIST" && $2 == k { out = (out == "" ? $3 : out ", " $3) } END { print out }' "$1"
+}
+
+ir_count() {
+    awk -F'\037' -v t="$2" -v idx="${3:-}" '$1 == t && (idx == "" || $2 == idx) { c++ } END { print c + 0 }' "$1"
+}
+
+ir_get_nth() {
+    awk -F'\037' -v t="$2" -v idx="$3" -v pos="$4" '$1 == t && $2 == idx { if (++n == pos) { print; exit } }' "$1"
+}
+
+# Sustituye (o elimina, si la nueva línea es vacía) la N-ésima línea TAG de una zona
+ir_replace_nth() {
+    local tmp="$WORK_DIR/ir_mod.tmp"
+    IR_NEWLINE="$5" awk -F'\037' -v t="$2" -v idx="$3" -v pos="$4" '
+        $1 == t && $2 == idx {
+            if (++n == pos) {
+                if (ENVIRON["IR_NEWLINE"] != "") print ENVIRON["IR_NEWLINE"]
+                next
+            }
+        }
+        { print }
+    ' "$1" >"$tmp" && mv "$tmp" "$1"
+}
+
+# Elimina todas las líneas con alguna de las etiquetas indicadas para un índice
+ir_delete_tags_for_idx() {
+    local ir_file="$1"
+    local idx="$2"
+    local tmp="$WORK_DIR/ir_mod.tmp"
+    shift 2
+    IR_TAGS=" $* " awk -F'\037' -v idx="$idx" '
+        index(ENVIRON["IR_TAGS"], " " $1 " ") > 0 && $2 == idx { next }
+        { print }
+    ' "$ir_file" >"$tmp" && mv "$tmp" "$ir_file"
+}
+
+replace_ir_opt() {
+    local ir_file="$1"
+    local full_key="$2"
+    local tmp="$WORK_DIR/ir_mod.tmp"
+    IR_NEWVAL="$3" awk -F'\037' -v k="$full_key" -v s="$IR_SEP" '
+        $1 == "OPT" && $2 == k {
+            if (!done) { print "OPT" s k s ENVIRON["IR_NEWVAL"]; done = 1 }
+            next
+        }
+        { print }
+        END { if (!done) print "OPT" s k s ENVIRON["IR_NEWVAL"] }
+    ' "$ir_file" >"$tmp" && mv "$tmp" "$ir_file"
+}
+
+remove_ir_opt() {
+    local tmp="$WORK_DIR/ir_mod.tmp"
+    awk -F'\037' -v k="$2" '!($1 == "OPT" && $2 == k)' "$1" >"$tmp" && mv "$tmp" "$1"
+}
+
+# Reemplaza una lista conservando su posición en el archivo (diffs mínimos)
+replace_ir_optlist() {
+    local ir_file="$1"
+    local full_key="$2"
+    local tmp="$WORK_DIR/ir_mod.tmp"
+    IR_ITEMS="$3" awk -F'\037' -v k="$full_key" -v s="$IR_SEP" '
+        function emit(    n, i, arr) {
+            n = split(ENVIRON["IR_ITEMS"], arr, s)
+            for (i = 1; i <= n; i++) if (arr[i] != "") print "OPTLIST" s k s arr[i]
+        }
+        $1 == "OPTLIST" && $2 == k {
+            if (!done) { emit(); done = 1 }
+            next
+        }
+        { print }
+        END { if (!done) emit() }
+    ' "$ir_file" >"$tmp" && mv "$tmp" "$ir_file"
+}
+
+sep_to_csv() {
+    printf '%s' "$1" | awk -v RS="$IR_SEP" 'NF { out = (out == "" ? $0 : out ", " $0) } END { print out }'
+}
+
+AWK_NORM_OWNER='
+function norm_owner(o, d,    lo, ld, n, m) {
+    lo = tolower(o)
+    ld = tolower(d)
+    sub(/\.$/, "", ld)
+    if (lo == "@" || lo == ld || lo == ld ".") return "@"
+    n = length(lo)
+    m = length(ld)
+    if (substr(lo, n, 1) == ".") {
+        if (n > m + 2 && substr(lo, n - m - 1) == "." ld ".") return substr(lo, 1, n - m - 2)
+        return lo
+    }
+    if (n > m + 1 && substr(lo, n - m) == "." ld) return substr(lo, 1, n - m - 1)
+    return lo
+}
+'
+
+# ¿Existe en la zona otro registro (o un CNAME, si only_cname=1) con el mismo
+# propietario? exclude_pos permite ignorar el registro que se está editando.
+zone_owner_exists() {
+    awk -F'\037' -v idx="$2" -v d="$3" -v ow="$4" -v ex="${5:-0}" -v oc="${6:-0}" "$AWK_NORM_OWNER"'
+        $1 == "ZONEREC" && $2 == idx {
+            n++
+            if (n == ex + 0) next
+            if (norm_owner($3, d) != norm_owner(ow, d)) next
+            if (oc == 1 && toupper($4) != "CNAME") next
+            found = 1
+        }
+        END { exit !found }
+    ' "$1"
+}
+
+# ------------------------------------------------------------------------------
+# Entrada interactiva
+# ------------------------------------------------------------------------------
 prompt_read() {
     local prompt_text="$1"
     local default_val="${2:-}"
@@ -2336,6 +2648,20 @@ prompt_yes_no() {
     done
 }
 
+bool_to_yn() {
+    if [ "$1" = "true" ]; then
+        printf 's'
+    else
+        printf 'n'
+    fi
+}
+
+trim_spaces() {
+    printf '%s' "$1" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+}
+
+# Lista separada por comas validada elemento a elemento. "-" = lista vacía.
+# Resultado en CSV_ITEMS (elementos separados por \037).
 prompt_csv_list() {
     local prompt_text="$1"
     local default_csv="$2"
@@ -2347,12 +2673,17 @@ prompt_csv_list() {
         local old_ifs="$IFS"
         local ok=1 item trimmed
         CSV_ITEMS=""
+        if [ "$(trim_spaces "$raw")" = "-" ]; then
+            return 0
+        fi
+        set -f
         IFS=','
         # shellcheck disable=SC2086
         set -- $raw
         IFS="$old_ifs"
+        set +f
         for item in "$@"; do
-            trimmed="$(printf '%s' "$item" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            trimmed="$(trim_spaces "$item")"
             [ -n "$trimmed" ] || continue
             if ! "$validator" "$trimmed"; then
                 log_warn "$err_msg: '$trimmed'"
@@ -2367,44 +2698,246 @@ prompt_csv_list() {
     done
 }
 
+# Lista de servidores NS "nombre" o "nombre=IP" separados por comas.
+# Resultado en NS_ITEMS (una línea "nombre<SEP>ip" por servidor).
+prompt_ns_list() {
+    local prompt_text="$1"
+    local default_csv="$2"
+    local allow_ip="$3"
+    while true; do
+        prompt_read "$prompt_text" "$default_csv" || return 1
+        local raw="$PROMPT_VAL"
+        local old_ifs="$IFS"
+        local ok=1 item name ip
+        NS_ITEMS=""
+        set -f
+        IFS=','
+        # shellcheck disable=SC2086
+        set -- $raw
+        IFS="$old_ifs"
+        set +f
+        for item in "$@"; do
+            item="$(trim_spaces "$item")"
+            [ -n "$item" ] || continue
+            name="$(trim_spaces "${item%%=*}")"
+            ip=""
+            case "$item" in
+                *=*) ip="$(trim_spaces "${item#*=}")" ;;
+            esac
+            if ! is_valid_owner_name "$name" || [ "$name" = "@" ] || [ "$name" = "*" ]; then
+                log_warn "Nombre de servidor NS inválido: '$name'"
+                ok=0
+                break
+            fi
+            if [ -n "$ip" ]; then
+                if [ "$allow_ip" -ne 1 ]; then
+                    log_warn "En zonas inversas indica solo el nombre del NS: '$item'"
+                    ok=0
+                    break
+                fi
+                if ! is_valid_ipv4 "$ip"; then
+                    log_warn "IPv4 inválida para '$name': '$ip'"
+                    ok=0
+                    break
+                fi
+            fi
+            NS_ITEMS="${NS_ITEMS}${name}${IR_SEP}${ip}
+"
+        done
+        if [ "$ok" -eq 1 ]; then
+            if [ -n "$NS_ITEMS" ]; then
+                return 0
+            fi
+            log_warn "Indica al menos un servidor NS."
+        fi
+    done
+}
+
 is_valid_forwarder_ip() {
     is_valid_ipv4 "$1" || is_valid_ipv6 "$1"
 }
 
-replace_ir_opt() {
+# ------------------------------------------------------------------------------
+# Selección de zonas y registros (numeración global: directas 1..F, inversas F+1..)
+# ------------------------------------------------------------------------------
+select_zone() {
     local ir_file="$1"
-    local full_key="$2"
-    local new_val="$3"
-    local tmp="$WORK_DIR/ir_mod.tmp"
-    awk -F'\037' -v k="$full_key" '$1 == "OPT" && $2 == k { next } { print }' "$ir_file" >"$tmp"
-    printf 'OPT%s%s%s%s\n' "$IR_SEP" "$full_key" "$IR_SEP" "$new_val" >>"$tmp"
-    mv "$tmp" "$ir_file"
+    local mode="${2:-any}"
+    local text="${3:-Número de zona}"
+    local def="${4:-}"
+    local list="$WORK_DIR/zone_choices.txt"
+
+    awk -F'\037' -v s="$IR_SEP" '
+        $1 == "ZONE" { f[++nf] = $2 s $3 }
+        $1 == "REVZONE" { r[++nr] = $2 s $3 }
+        END {
+            for (i = 1; i <= nf; i++) print i s "fwd" s f[i]
+            for (i = 1; i <= nr; i++) print (nf + i) s "rev" s r[i]
+        }
+    ' "$ir_file" >"$list"
+
+    local count
+    count="$(awk -F'\037' -v m="$mode" 'm == "any" || $2 == m { c++ } END { print c + 0 }' "$list")"
+    if [ "$count" -eq 0 ]; then
+        case "$mode" in
+            fwd) log_warn "No hay zonas directas. Crea una primero con la opción 2." ;;
+            rev) log_warn "No hay zonas inversas explícitas." ;;
+            *)   log_warn "No hay zonas configuradas." ;;
+        esac
+        return 1
+    fi
+
+    local choice=""
+    if [ "$count" -eq 1 ]; then
+        choice="$(awk -F'\037' -v m="$mode" 'm == "any" || $2 == m { print $1; exit }' "$list")"
+    else
+        awk -F'\037' -v m="$mode" '
+            m == "any" || $2 == m { printf("  [%s] %s (%s)\n", $1, $4, ($2 == "fwd" ? "directa" : "inversa")) }
+        ' "$list"
+        prompt_read "$text" "$def" || return 1
+        choice="$PROMPT_VAL"
+    fi
+
+    local line
+    line="$(awk -F'\037' -v m="$mode" -v c="$choice" '(m == "any" || $2 == m) && $1 == c { print; exit }' "$list")"
+    if [ -z "$line" ]; then
+        log_warn "Zona '$choice' no encontrada."
+        return 1
+    fi
+    local _pos
+    IFS="$IR_SEP" read -r _pos SEL_KIND SEL_IDX SEL_NAME <<EOF
+$line
+EOF
+    if [ "$count" -eq 1 ]; then
+        printf 'Zona: %s\n' "$SEL_NAME"
+    fi
+    return 0
 }
 
-replace_ir_optlist() {
+print_zone_records() {
     local ir_file="$1"
-    local full_key="$2"
-    local sep_items="$3"
-    local tmp="$WORK_DIR/ir_mod.tmp"
-    awk -F'\037' -v k="$full_key" '$1 == "OPTLIST" && $2 == k { next } { print }' "$ir_file" >"$tmp"
-    local old_ifs="$IFS" item
-    IFS="$IR_SEP"
-    for item in $sep_items; do
-        [ -n "$item" ] || continue
-        printf 'OPTLIST%s%s%s%s\n' "$IR_SEP" "$full_key" "$IR_SEP" "$item" >>"$tmp"
-    done
-    IFS="$old_ifs"
-    mv "$tmp" "$ir_file"
+    local kind="$2"
+    local idx="$3"
+    if [ "$kind" = "fwd" ]; then
+        awk -F'\037' -v idx="$idx" '
+            $1 == "ZONEREC" && $2 == idx {
+                n++
+                extra = ""
+                if ($6 != "") extra = extra "  prio=" $6
+                if ($7 != "") extra = extra "  peso=" $7
+                if ($8 != "") extra = extra "  puerto=" $8
+                if ($9 != "") extra = extra "  ttl=" $9
+                if ($10 != "") extra = extra "  ptr=" $10
+                printf("  %3d) %-22s %-6s %s%s\n", n, $3, toupper($4), $5, extra)
+            }
+        ' "$ir_file"
+    else
+        awk -F'\037' -v idx="$idx" '
+            $1 == "REVREC" && $2 == idx {
+                n++
+                printf("  %3d) %-22s %-6s %s%s\n", n, $3, "PTR", $4, ($5 != "" ? "  ttl=" $5 : ""))
+            }
+        ' "$ir_file"
+    fi
 }
 
-interactive_add_record_to_zone() {
+select_record() {
+    local ir_file="$1"
+    local kind="$2"
+    local idx="$3"
+    local tag="ZONEREC"
+    if [ "$kind" = "rev" ]; then
+        tag="REVREC"
+    fi
+    local n
+    n="$(ir_count "$ir_file" "$tag" "$idx")"
+    if [ "$n" -eq 0 ]; then
+        log_warn "La zona no tiene registros."
+        return 1
+    fi
+    print_zone_records "$ir_file" "$kind" "$idx"
+    prompt_read "Número de registro [1-$n]" "" || return 1
+    if ! is_valid_uint "$PROMPT_VAL" || [ "$PROMPT_VAL" -lt 1 ] || [ "$PROMPT_VAL" -gt "$n" ]; then
+        log_warn "Número de registro no válido: '$PROMPT_VAL'"
+        return 1
+    fi
+    SEL_POS="$PROMPT_VAL"
+    return 0
+}
+
+print_zone_listing() {
+    local ir_file="$1"
+    awk -F'\037' '
+        function revname(cidr,    parts, o, m) {
+            split(cidr, parts, "/")
+            split(parts[1], o, ".")
+            m = parts[2]
+            if (m == 24) return o[3] "." o[2] "." o[1] ".in-addr.arpa"
+            if (m == 16) return o[2] "." o[1] ".in-addr.arpa"
+            if (m == 8) return o[1] ".in-addr.arpa"
+            return "?"
+        }
+        $1 == "OPT" && $2 == "server.default_ttl" { dttl = $3 }
+        $1 == "ZONE" { zf[++nf] = $2; zdom[$2] = $3; zttl[$2] = $4; zptr[$2] = $5 }
+        $1 == "ZONENS" { zns[$2] = zns[$2] (zns[$2] == "" ? "" : ", ") $3 ($4 != "" ? " (" $4 ")" : "") }
+        $1 == "ZONEREC" { zrc[$2]++; zr[$2, zrc[$2]] = $0 }
+        $1 == "REVZONE" { rf[++nr] = $2; rsub[$2] = $3; rttl[$2] = $4 }
+        $1 == "REVNS" { rns[$2] = rns[$2] (rns[$2] == "" ? "" : ", ") $3 }
+        $1 == "REVREC" { rrc[$2]++; rr[$2, rrc[$2]] = $0 }
+        END {
+            if (dttl == "") dttl = "3600"
+            print ""
+            print "=== Zonas y registros ==="
+            printf("Zonas directas: %d\n", nf + 0)
+            for (i = 1; i <= nf; i++) {
+                id = zf[i]
+                printf("  [%d] %s  (TTL %s, auto_ptr=%s)\n", i, zdom[id], (zttl[id] == "" ? dttl : zttl[id]), (zptr[id] == "" ? "false" : zptr[id]))
+                printf("      NS: %s\n", (zns[id] == "" ? "(por defecto: <hostname>." zdom[id] ")" : zns[id]))
+                if (zrc[id] + 0 == 0) print "      (sin registros)"
+                for (j = 1; j <= zrc[id]; j++) {
+                    split(zr[id, j], f, "\037")
+                    extra = ""
+                    if (f[6] != "") extra = extra "  prio=" f[6]
+                    if (f[7] != "") extra = extra "  peso=" f[7]
+                    if (f[8] != "") extra = extra "  puerto=" f[8]
+                    if (f[9] != "") extra = extra "  ttl=" f[9]
+                    if (f[10] != "") extra = extra "  ptr=" f[10]
+                    printf("      %3d) %-22s %-6s %s%s\n", j, f[3], toupper(f[4]), f[5], extra)
+                }
+            }
+            printf("Zonas inversas: %d\n", nr + 0)
+            for (i = 1; i <= nr; i++) {
+                id = rf[i]
+                printf("  [%d] %s -> %s  (TTL %s)\n", nf + i, rsub[id], revname(rsub[id]), (rttl[id] == "" ? dttl : rttl[id]))
+                printf("      NS: %s\n", (rns[id] == "" ? "(NS de la primera zona directa)" : rns[id]))
+                if (rrc[id] + 0 == 0) print "      (sin registros PTR explícitos)"
+                for (j = 1; j <= rrc[id]; j++) {
+                    split(rr[id, j], f, "\037")
+                    printf("      %3d) %-22s %-6s %s%s\n", j, f[3], "PTR", f[4], (f[5] != "" ? "  ttl=" f[5] : ""))
+                }
+            }
+            print "(Los PTR automáticos de auto_ptr se generan al aplicar y no se listan aquí.)"
+        }
+    ' "$ir_file"
+}
+
+# ------------------------------------------------------------------------------
+# Registros: alta, edición y borrado
+# ------------------------------------------------------------------------------
+# Pide (o edita) los campos de un registro de zona directa con validación DNS.
+# Argumentos: ir z_idx dominio excluir_pos [nombre tipo valor prio peso puerto ttl]
+# Resultado en REC_NAME REC_TYPE REC_VAL REC_PRIO REC_WEIGHT REC_PORT REC_TTL.
+prompt_record_fields() {
     local ir_file="$1"
     local z_idx="$2"
     local domain="$3"
+    local exclude="${4:-0}"
+    local d_name="${5:-}" d_type="${6:-}" d_val="${7:-}" d_prio="${8:-}"
+    local d_weight="${9:-}" d_port="${10:-}" d_ttl="${11:-}"
+    local r_name r_type r_val="" r_prio="" r_weight="" r_port="" r_ttl=""
 
-    local r_name r_type r_val r_prio="" r_weight="" r_port="" r_ttl=""
     while true; do
-        prompt_read "  Nombre del registro (ej. www, mail, @, *)" "" || return 1
+        prompt_read "  Nombre del registro (ej. www, mail, @, *)" "$d_name" || return 1
         r_name="$PROMPT_VAL"
         [ -n "$r_name" ] || { log_warn "El nombre no puede estar vacío."; continue; }
         is_valid_owner_name "$r_name" && break
@@ -2412,27 +2945,35 @@ interactive_add_record_to_zone() {
     done
 
     while true; do
-        prompt_read "  Tipo (A, AAAA, CNAME, MX, TXT, SRV, NS)" "A" || return 1
+        prompt_read "  Tipo (A, AAAA, CNAME, MX, TXT, SRV, NS, PTR)" "${d_type:-A}" || return 1
         r_type="$(to_upper "$PROMPT_VAL")"
         case "$r_type" in
-            A|AAAA|CNAME|MX|TXT|SRV|NS) break ;;
+            A|AAAA|CNAME|MX|TXT|SRV|NS|PTR) break ;;
             *) log_warn "Tipo no soportado: '$r_type'" ;;
         esac
     done
+
+    # Si cambia el tipo, los valores anteriores dejan de servir como sugerencia
+    if [ "$r_type" != "$(to_upper "$d_type")" ]; then
+        d_val=""
+        d_prio=""
+        d_weight=""
+        d_port=""
+    fi
 
     local norm_owner
     norm_owner="$(normalize_owner_in_zone "$r_name" "$domain")"
     if [ "$r_type" = "CNAME" ]; then
         if [ "$norm_owner" = "@" ]; then
-            log_warn "No se permite CNAME en la raíz '@'."
+            log_warn "No se permite CNAME en la raíz '@' (RFC 1034)."
             return 1
         fi
-        if awk -F'\037' -v idx="$z_idx" -v ow="$norm_owner" '$1=="ZONEREC" && $2==idx && $3==ow { found=1 } END { exit !found }' "$ir_file"; then
+        if zone_owner_exists "$ir_file" "$z_idx" "$domain" "$r_name" "$exclude" 0; then
             log_warn "Ya existe un registro para '$norm_owner'; no puede combinarse con CNAME."
             return 1
         fi
     else
-        if awk -F'\037' -v idx="$z_idx" -v ow="$norm_owner" '$1=="ZONEREC" && $2==idx && $3==ow && toupper($4)=="CNAME" { found=1 } END { exit !found }' "$ir_file"; then
+        if zone_owner_exists "$ir_file" "$z_idx" "$domain" "$r_name" "$exclude" 1; then
             log_warn "Ya existe un CNAME para '$norm_owner'; no se pueden añadir otros tipos."
             return 1
         fi
@@ -2441,7 +2982,7 @@ interactive_add_record_to_zone() {
     case "$r_type" in
         A)
             while true; do
-                prompt_read "  Dirección IPv4" "" || return 1
+                prompt_read "  Dirección IPv4" "$d_val" || return 1
                 r_val="$PROMPT_VAL"
                 is_valid_ipv4 "$r_val" && break
                 log_warn "IPv4 inválida: '$r_val'"
@@ -2449,15 +2990,15 @@ interactive_add_record_to_zone() {
             ;;
         AAAA)
             while true; do
-                prompt_read "  Dirección IPv6" "" || return 1
+                prompt_read "  Dirección IPv6" "$d_val" || return 1
                 r_val="$PROMPT_VAL"
                 is_valid_ipv6 "$r_val" && break
                 log_warn "IPv6 inválida: '$r_val'"
             done
             ;;
-        CNAME|NS)
+        CNAME|NS|PTR)
             while true; do
-                prompt_read "  Destino (hostname o FQDN)" "" || return 1
+                prompt_read "  Destino (hostname o FQDN)" "$d_val" || return 1
                 r_val="$PROMPT_VAL"
                 if [ -n "$r_val" ] && is_valid_owner_name "$r_val"; then
                     break
@@ -2467,13 +3008,13 @@ interactive_add_record_to_zone() {
             ;;
         MX)
             while true; do
-                prompt_read "  Prioridad MX" "10" || return 1
+                prompt_read "  Prioridad MX" "${d_prio:-10}" || return 1
                 r_prio="$PROMPT_VAL"
                 is_valid_uint "$r_prio" && [ "$r_prio" -le 65535 ] && break
                 log_warn "Prioridad inválida (0-65535): '$r_prio'"
             done
             while true; do
-                prompt_read "  Servidor de correo destino (ej. mail.$domain)" "" || return 1
+                prompt_read "  Servidor de correo destino (ej. mail.$domain)" "$d_val" || return 1
                 r_val="$PROMPT_VAL"
                 if [ -n "$r_val" ] && is_valid_owner_name "$r_val"; then
                     break
@@ -2483,25 +3024,25 @@ interactive_add_record_to_zone() {
             ;;
         SRV)
             while true; do
-                prompt_read "  Prioridad SRV" "10" || return 1
+                prompt_read "  Prioridad SRV" "${d_prio:-10}" || return 1
                 r_prio="$PROMPT_VAL"
                 is_valid_uint "$r_prio" && [ "$r_prio" -le 65535 ] && break
                 log_warn "Prioridad inválida."
             done
             while true; do
-                prompt_read "  Peso SRV" "5" || return 1
+                prompt_read "  Peso SRV" "${d_weight:-5}" || return 1
                 r_weight="$PROMPT_VAL"
                 is_valid_uint "$r_weight" && [ "$r_weight" -le 65535 ] && break
                 log_warn "Peso inválido."
             done
             while true; do
-                prompt_read "  Puerto SRV" "" || return 1
+                prompt_read "  Puerto SRV" "$d_port" || return 1
                 r_port="$PROMPT_VAL"
                 is_valid_uint "$r_port" && [ "$r_port" -le 65535 ] && break
                 log_warn "Puerto inválido."
             done
             while true; do
-                prompt_read "  Servidor destino SRV" "" || return 1
+                prompt_read "  Servidor destino SRV" "$d_val" || return 1
                 r_val="$PROMPT_VAL"
                 if [ -n "$r_val" ] && is_valid_owner_name "$r_val"; then
                     break
@@ -2511,7 +3052,7 @@ interactive_add_record_to_zone() {
             ;;
         TXT)
             while true; do
-                prompt_read "  Texto TXT (ej. v=spf1 mx -all)" "" || return 1
+                prompt_read "  Texto TXT (ej. v=spf1 mx -all)" "$d_val" || return 1
                 r_val="$PROMPT_VAL"
                 [ -n "$r_val" ] && break
                 log_warn "El valor TXT no puede estar vacío."
@@ -2520,23 +3061,149 @@ interactive_add_record_to_zone() {
     esac
 
     while true; do
-        prompt_read "  TTL específico (Enter para heredar de zona)" "" || return 1
+        if [ -n "$d_ttl" ]; then
+            prompt_read "  TTL específico (\"-\" para heredar de la zona)" "$d_ttl" || return 1
+        else
+            prompt_read "  TTL específico (Enter para heredar de zona)" "" || return 1
+        fi
         r_ttl="$PROMPT_VAL"
+        if [ "$r_ttl" = "-" ]; then
+            r_ttl=""
+        fi
         [ -z "$r_ttl" ] && break
         is_valid_uint "$r_ttl" && [ "$r_ttl" -gt 0 ] && break
         log_warn "TTL inválido: '$r_ttl'"
     done
 
-    printf 'ZONEREC%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n' \
-        "$IR_SEP" "$z_idx" "$IR_SEP" "$r_name" "$IR_SEP" "$r_type" "$IR_SEP" "$r_val" \
-        "$IR_SEP" "$r_prio" "$IR_SEP" "$r_weight" "$IR_SEP" "$r_port" "$IR_SEP" "$r_ttl" "$IR_SEP" "" >>"$ir_file"
-    log_ok "Registro añadido: $r_name ($r_type -> $r_val)"
+    REC_NAME="$r_name"
+    REC_TYPE="$r_type"
+    REC_VAL="$r_val"
+    REC_PRIO="$r_prio"
+    REC_WEIGHT="$r_weight"
+    REC_PORT="$r_port"
+    REC_TTL="$r_ttl"
     return 0
 }
 
+interactive_add_record_to_zone() {
+    local ir_file="$1"
+    local z_idx="$2"
+    local domain="$3"
+    prompt_record_fields "$ir_file" "$z_idx" "$domain" 0 || return 1
+    printf '%s\n' "$(ir_join ZONEREC "$z_idx" "$REC_NAME" "$REC_TYPE" "$REC_VAL" "$REC_PRIO" "$REC_WEIGHT" "$REC_PORT" "$REC_TTL" "")" >>"$ir_file"
+    log_ok "Registro añadido: $REC_NAME ($REC_TYPE -> $REC_VAL)"
+    return 0
+}
+
+# Pide los campos de un PTR. Argumentos: subred zona_inversa [ip valor ttl preguntar_ttl]
+prompt_ptr_fields() {
+    local rz_subnet="$1"
+    local rev_name="$2"
+    local d_ip="${3:-}" d_val="${4:-}" d_ttl="${5:-}" ask_ttl="${6:-0}"
+    local p_ip p_val p_ttl=""
+    while true; do
+        prompt_read "  IPv4 para PTR dentro de $rz_subnet" "$d_ip" || return 1
+        p_ip="$PROMPT_VAL"
+        if is_valid_ipv4 "$p_ip" && ip_to_ptr_host_for_rev_zone "$p_ip" "$rev_name" >/dev/null 2>&1; then
+            break
+        fi
+        log_warn "La IP '$p_ip' no es válida o no pertenece a '$rz_subnet'."
+    done
+    while true; do
+        prompt_read "  Hostname FQDN destino (ej. host.homelab.local)" "$d_val" || return 1
+        p_val="$PROMPT_VAL"
+        [ -n "$p_val" ] && is_valid_owner_name "$p_val" && break
+        log_warn "Hostname inválido."
+    done
+    if [ "$ask_ttl" -eq 1 ]; then
+        while true; do
+            if [ -n "$d_ttl" ]; then
+                prompt_read "  TTL específico (\"-\" para heredar de la zona)" "$d_ttl" || return 1
+            else
+                prompt_read "  TTL específico (Enter para heredar de zona)" "" || return 1
+            fi
+            p_ttl="$PROMPT_VAL"
+            if [ "$p_ttl" = "-" ]; then
+                p_ttl=""
+            fi
+            [ -z "$p_ttl" ] && break
+            is_valid_uint "$p_ttl" && [ "$p_ttl" -gt 0 ] && break
+            log_warn "TTL inválido: '$p_ttl'"
+        done
+    fi
+    PTR_IP="$p_ip"
+    PTR_VAL="$p_val"
+    PTR_TTL="$p_ttl"
+    return 0
+}
+
+interactive_edit_record() {
+    local ir_file="$1"
+    select_zone "$ir_file" any "Número de zona" || return 1
+    local kind="$SEL_KIND" idx="$SEL_IDX" zname="$SEL_NAME"
+    select_record "$ir_file" "$kind" "$idx" || return 1
+    local pos="$SEL_POS"
+    local line _t _z
+    if [ "$kind" = "fwd" ]; then
+        local o_name o_type o_val o_prio o_weight o_port o_ttl o_ptr
+        line="$(ir_get_nth "$ir_file" ZONEREC "$idx" "$pos")"
+        IFS="$IR_SEP" read -r _t _z o_name o_type o_val o_prio o_weight o_port o_ttl o_ptr <<EOF
+$line
+EOF
+        o_type="$(to_upper "$o_type")"
+        printf 'Editando %s %s %s (Enter conserva cada valor actual)\n' "$o_name" "$o_type" "$o_val"
+        prompt_record_fields "$ir_file" "$idx" "$zname" "$pos" \
+            "$o_name" "$o_type" "$o_val" "$o_prio" "$o_weight" "$o_port" "$o_ttl" || return 1
+        ir_replace_nth "$ir_file" ZONEREC "$idx" "$pos" \
+            "$(ir_join ZONEREC "$idx" "$REC_NAME" "$REC_TYPE" "$REC_VAL" "$REC_PRIO" "$REC_WEIGHT" "$REC_PORT" "$REC_TTL" "$o_ptr")" || return 1
+        log_ok "Registro actualizado: $REC_NAME ($REC_TYPE -> $REC_VAL)"
+    else
+        local o_ip o_val o_ttl rev_name
+        line="$(ir_get_nth "$ir_file" REVREC "$idx" "$pos")"
+        IFS="$IR_SEP" read -r _t _z o_ip o_val o_ttl <<EOF
+$line
+EOF
+        rev_name="$(subnet_to_rev_zone "$zname")"
+        printf 'Editando PTR %s -> %s (Enter conserva cada valor actual)\n' "$o_ip" "$o_val"
+        prompt_ptr_fields "$zname" "$rev_name" "$o_ip" "$o_val" "$o_ttl" 1 || return 1
+        ir_replace_nth "$ir_file" REVREC "$idx" "$pos" "$(ir_join REVREC "$idx" "$PTR_IP" "$PTR_VAL" "$PTR_TTL")" || return 1
+        log_ok "PTR actualizado: $PTR_IP -> $PTR_VAL"
+    fi
+    return 0
+}
+
+interactive_delete_record() {
+    local ir_file="$1"
+    select_zone "$ir_file" any "Número de zona" || return 1
+    local kind="$SEL_KIND" idx="$SEL_IDX"
+    select_record "$ir_file" "$kind" "$idx" || return 1
+    local tag="ZONEREC" desc line
+    if [ "$kind" = "rev" ]; then
+        tag="REVREC"
+    fi
+    line="$(ir_get_nth "$ir_file" "$tag" "$idx" "$SEL_POS")"
+    if [ "$kind" = "fwd" ]; then
+        desc="$(printf '%s\n' "$line" | awk -F'\037' '{ print $3 " " toupper($4) " " $5 }')"
+    else
+        desc="$(printf '%s\n' "$line" | awk -F'\037' '{ print $3 " PTR " $4 }')"
+    fi
+    prompt_yes_no "¿Eliminar el registro '$desc'?" "n" || return 1
+    if [ "$PROMPT_VAL" != "true" ]; then
+        log_info "Eliminación cancelada."
+        return 1
+    fi
+    ir_replace_nth "$ir_file" "$tag" "$idx" "$SEL_POS" "" || return 1
+    log_ok "Registro eliminado: $desc"
+    return 0
+}
+
+# ------------------------------------------------------------------------------
+# Zonas: alta, edición y borrado
+# ------------------------------------------------------------------------------
 interactive_add_zone() {
     local ir_file="$1"
     local srv_host="${2:-ns1}"
+    local def_ip="${3:-}"
     local domain z_ttl auto_ptr ns_name ns_ip
 
     while true; do
@@ -2547,7 +3214,7 @@ interactive_add_zone() {
             log_warn "Dominio inválido: '$domain'"
             continue
         fi
-        if awk -F'\037' -v d="$domain" '$1=="ZONE" && $3==d { found=1 } END { exit !found }' "$ir_file"; then
+        if awk -F'\037' -v d="$domain" '$1=="ZONE" && tolower($3)==tolower(d) { found=1 } END { exit !found }' "$ir_file"; then
             log_warn "El dominio '$domain' ya existe en la configuración."
             continue
         fi
@@ -2572,8 +3239,15 @@ interactive_add_zone() {
     done
 
     while true; do
-        prompt_read "IP del servidor NS (opcional si ya habrá registro A, recomendada)" "" || return 1
+        if [ -n "$def_ip" ]; then
+            prompt_read "IP del servidor NS (\"-\" si no quieres registro glue)" "$def_ip" || return 1
+        else
+            prompt_read "IP del servidor NS (opcional si ya habrá registro A, recomendada)" "" || return 1
+        fi
         ns_ip="$PROMPT_VAL"
+        if [ "$ns_ip" = "-" ]; then
+            ns_ip=""
+        fi
         [ -z "$ns_ip" ] && break
         is_valid_ipv4 "$ns_ip" && break
         log_warn "IPv4 inválida: '$ns_ip'"
@@ -2582,8 +3256,8 @@ interactive_add_zone() {
     local next_idx
     next_idx="$(awk -F'\037' '$1=="ZONE" { if ($2+0 > m) m = $2+0 } END { print m + 1 }' "$ir_file")"
 
-    printf 'ZONE%s%s%s%s%s%s%s%s\n' "$IR_SEP" "$next_idx" "$IR_SEP" "$domain" "$IR_SEP" "$z_ttl" "$IR_SEP" "$auto_ptr" >>"$ir_file"
-    printf 'ZONENS%s%s%s%s%s%s\n' "$IR_SEP" "$next_idx" "$IR_SEP" "$ns_name" "$IR_SEP" "$ns_ip" >>"$ir_file"
+    printf '%s\n' "$(ir_join ZONE "$next_idx" "$domain" "$z_ttl" "$auto_ptr")" >>"$ir_file"
+    printf '%s\n' "$(ir_join ZONENS "$next_idx" "$ns_name" "$ns_ip")" >>"$ir_file"
 
     if prompt_yes_no "¿Quieres añadir registros DNS a '$domain' ahora?" "s"; then
         if [ "$PROMPT_VAL" = "true" ]; then
@@ -2596,12 +3270,30 @@ interactive_add_zone() {
             done
         fi
     fi
+    return 0
+}
+
+default_reverse_ns() {
+    local ir_file="$1"
+    local ns
+    ns="$(awk -F'\037' '$1 == "ZONENS" && $3 != "" { print $3; exit }' "$ir_file")"
+    if [ -z "$ns" ]; then
+        local host dom
+        host="$(ir_get_opt "$ir_file" server.hostname)"
+        dom="$(awk -F'\037' '$1 == "ZONE" { print $3; exit }' "$ir_file")"
+        if [ -n "$dom" ]; then
+            ns="${host:-ns1}.${dom}"
+        else
+            ns="ns1.homelab.local"
+        fi
+    fi
+    printf '%s' "$ns"
 }
 
 interactive_add_reverse_or_ptr() {
     local ir_file="$1"
     local rz_count
-    rz_count="$(awk -F'\037' '$1=="REVZONE" { c++ } END { print c+0 }' "$ir_file")"
+    rz_count="$(ir_count "$ir_file" REVZONE)"
 
     local rz_idx="" rz_subnet=""
     if [ "$rz_count" -gt 0 ]; then
@@ -2620,7 +3312,7 @@ interactive_add_reverse_or_ptr() {
         while true; do
             prompt_read "Subred inversa (CIDR /24, /16 o /8, ej. 192.168.50.0/24)" "" || return 1
             rz_subnet="$PROMPT_VAL"
-            if is_valid_cidr "$rz_subnet"; then
+            if is_valid_cidr "$rz_subnet" && is_valid_ipv4 "${rz_subnet%%/*}"; then
                 case "${rz_subnet#*/}" in
                     8|16|24) break ;;
                 esac
@@ -2634,69 +3326,275 @@ interactive_add_reverse_or_ptr() {
             is_valid_uint "$rz_ttl" && [ "$rz_ttl" -gt 0 ] && break
             log_warn "TTL inválido."
         done
-        prompt_read "Servidor NS para la zona inversa" "ns1.homelab.local" || return 1
-        ns_name="$PROMPT_VAL"
+        while true; do
+            prompt_read "Servidor NS para la zona inversa" "$(default_reverse_ns "$ir_file")" || return 1
+            ns_name="$PROMPT_VAL"
+            is_valid_owner_name "$ns_name" && break
+            log_warn "Nombre de NS inválido."
+        done
 
         rz_idx="$(awk -F'\037' '$1=="REVZONE" { if ($2+0 > m) m = $2+0 } END { print m + 1 }' "$ir_file")"
-        printf 'REVZONE%s%s%s%s%s%s\n' "$IR_SEP" "$rz_idx" "$IR_SEP" "$rz_subnet" "$IR_SEP" "$rz_ttl" >>"$ir_file"
-        printf 'REVNS%s%s%s%s\n' "$IR_SEP" "$rz_idx" "$IR_SEP" "$ns_name" >>"$ir_file"
+        printf '%s\n' "$(ir_join REVZONE "$rz_idx" "$rz_subnet" "$rz_ttl")" >>"$ir_file"
+        printf '%s\n' "$(ir_join REVNS "$rz_idx" "$ns_name")" >>"$ir_file"
     fi
 
     local rev_name
     rev_name="$(subnet_to_rev_zone "$rz_subnet")"
 
     while true; do
-        local p_ip p_val
-        while true; do
-            prompt_read "  IPv4 para PTR dentro de $rz_subnet" "" || return 1
-            p_ip="$PROMPT_VAL"
-            if is_valid_ipv4 "$p_ip" && ip_to_ptr_host_for_rev_zone "$p_ip" "$rev_name" >/dev/null 2>&1; then
-                break
-            fi
-            log_warn "La IP '$p_ip' no es válida o no pertenece a '$rz_subnet'."
-        done
-        while true; do
-            prompt_read "  Hostname FQDN destino (ej. host.homelab.local)" "" || return 1
-            p_val="$PROMPT_VAL"
-            [ -n "$p_val" ] && is_valid_owner_name "$p_val" && break
-            log_warn "Hostname inválido."
-        done
-        printf 'REVREC%s%s%s%s%s%s%s\n' "$IR_SEP" "$rz_idx" "$IR_SEP" "$p_ip" "$IR_SEP" "$p_val" "$IR_SEP" >>"$ir_file"
-        log_ok "Registro PTR añadido: $p_ip -> $p_val"
+        prompt_ptr_fields "$rz_subnet" "$rev_name" || return 1
+        printf '%s\n' "$(ir_join REVREC "$rz_idx" "$PTR_IP" "$PTR_VAL" "")" >>"$ir_file"
+        log_ok "Registro PTR añadido: $PTR_IP -> $PTR_VAL"
         if ! prompt_yes_no "¿Añadir otro PTR en $rz_subnet?" "n"; then
             break
         fi
         [ "$PROMPT_VAL" = "true" ] || break
     done
+    return 0
+}
+
+interactive_edit_zone() {
+    local ir_file="$1"
+    select_zone "$ir_file" any "Número de zona" || return 1
+    local kind="$SEL_KIND" idx="$SEL_IDX" zname="$SEL_NAME"
+    local def_ttl
+    def_ttl="$(ir_get_opt "$ir_file" server.default_ttl)"
+    def_ttl="${def_ttl:-3600}"
+    local tmp="$WORK_DIR/ir_mod.tmp"
+
+    if [ "$kind" = "fwd" ]; then
+        local line _t _i z_dom z_ttl z_ptr new_ttl new_ptr cur_ptr cur_ns
+        line="$(awk -F'\037' -v idx="$idx" '$1 == "ZONE" && $2 == idx { print; exit }' "$ir_file")"
+        IFS="$IR_SEP" read -r _t _i z_dom z_ttl z_ptr <<EOF
+$line
+EOF
+        printf 'Editando zona %s (Enter conserva cada valor actual)\n' "$z_dom"
+        while true; do
+            prompt_read "TTL por defecto de la zona (segundos)" "${z_ttl:-$def_ttl}" || return 1
+            new_ttl="$PROMPT_VAL"
+            is_valid_uint "$new_ttl" && [ "$new_ttl" -gt 0 ] && break
+            log_warn "TTL inválido."
+        done
+        cur_ptr="$(normalize_bool "${z_ptr:-false}" || printf 'false')"
+        prompt_yes_no "¿Generar PTR automáticos desde los registros A (auto_ptr)?" "$(bool_to_yn "$cur_ptr")" || return 1
+        new_ptr="$PROMPT_VAL"
+
+        cur_ns="$(awk -F'\037' -v idx="$idx" '
+            $1 == "ZONENS" && $2 == idx {
+                item = $3
+                if ($4 != "") item = item "=" $4
+                out = (out == "" ? item : out ", " item)
+            }
+            END { print out }
+        ' "$ir_file")"
+        if [ -z "$cur_ns" ]; then
+            local host
+            host="$(ir_get_opt "$ir_file" server.hostname)"
+            cur_ns="${host:-ns1}.${z_dom}"
+        fi
+        prompt_ns_list "Servidores NS (nombre o nombre=IP, separados por comas)" "$cur_ns" 1 || return 1
+
+        awk -F'\037' -v idx="$idx" -v s="$IR_SEP" -v ttl="$new_ttl" -v ptr="$new_ptr" '
+            $1 == "ZONE" && $2 == idx { print "ZONE" s $2 s $3 s ttl s ptr; next }
+            $1 == "ZONENS" && $2 == idx { next }
+            { print }
+        ' "$ir_file" >"$tmp" && mv "$tmp" "$ir_file"
+        local n_name n_ip
+        while IFS="$IR_SEP" read -r n_name n_ip; do
+            if [ -n "$n_name" ]; then
+                printf '%s\n' "$(ir_join ZONENS "$idx" "$n_name" "$n_ip")" >>"$ir_file"
+            fi
+        done <<EOF
+$NS_ITEMS
+EOF
+        log_ok "Zona '$z_dom' actualizada."
+    else
+        local line _t _i r_sub r_ttl new_ttl cur_ns
+        line="$(awk -F'\037' -v idx="$idx" '$1 == "REVZONE" && $2 == idx { print; exit }' "$ir_file")"
+        IFS="$IR_SEP" read -r _t _i r_sub r_ttl <<EOF
+$line
+EOF
+        printf 'Editando zona inversa %s (Enter conserva cada valor actual)\n' "$r_sub"
+        while true; do
+            prompt_read "TTL de la zona inversa" "${r_ttl:-$def_ttl}" || return 1
+            new_ttl="$PROMPT_VAL"
+            is_valid_uint "$new_ttl" && [ "$new_ttl" -gt 0 ] && break
+            log_warn "TTL inválido."
+        done
+        cur_ns="$(awk -F'\037' -v idx="$idx" '$1 == "REVNS" && $2 == idx { out = (out == "" ? $3 : out ", " $3) } END { print out }' "$ir_file")"
+        prompt_ns_list "Servidores NS (separados por comas)" "${cur_ns:-$(default_reverse_ns "$ir_file")}" 0 || return 1
+
+        awk -F'\037' -v idx="$idx" -v s="$IR_SEP" -v ttl="$new_ttl" '
+            $1 == "REVZONE" && $2 == idx { print "REVZONE" s $2 s $3 s ttl; next }
+            $1 == "REVNS" && $2 == idx { next }
+            { print }
+        ' "$ir_file" >"$tmp" && mv "$tmp" "$ir_file"
+        local n_name n_ip
+        while IFS="$IR_SEP" read -r n_name n_ip; do
+            if [ -n "$n_name" ]; then
+                printf '%s\n' "$(ir_join REVNS "$idx" "$n_name")" >>"$ir_file"
+            fi
+        done <<EOF
+$NS_ITEMS
+EOF
+        log_ok "Zona inversa '$r_sub' actualizada."
+    fi
+    return 0
+}
+
+interactive_delete_zone() {
+    local ir_file="$1"
+    local total
+    total=$(( $(ir_count "$ir_file" ZONE) + $(ir_count "$ir_file" REVZONE) ))
+    select_zone "$ir_file" any "Número de zona" || return 1
+    if [ "$total" -le 1 ]; then
+        log_warn "No se puede eliminar '$SEL_NAME': es la única zona y la configuración necesita al menos una."
+        return 1
+    fi
+    local n_rec
+    if [ "$SEL_KIND" = "fwd" ]; then
+        n_rec="$(ir_count "$ir_file" ZONEREC "$SEL_IDX")"
+    else
+        n_rec="$(ir_count "$ir_file" REVREC "$SEL_IDX")"
+    fi
+    prompt_yes_no "¿Eliminar la zona '$SEL_NAME' y sus $n_rec registros?" "n" || return 1
+    if [ "$PROMPT_VAL" != "true" ]; then
+        log_info "Eliminación cancelada."
+        return 1
+    fi
+    if [ "$SEL_KIND" = "fwd" ]; then
+        ir_delete_tags_for_idx "$ir_file" "$SEL_IDX" ZONE ZONENS ZONEREC || return 1
+    else
+        ir_delete_tags_for_idx "$ir_file" "$SEL_IDX" REVZONE REVNS REVREC || return 1
+    fi
+    log_ok "Zona '$SEL_NAME' eliminada (sus archivos se borrarán del servidor en el próximo --apply)."
+    return 0
+}
+
+# ------------------------------------------------------------------------------
+# Opciones del servidor (precargadas con los valores actuales)
+# ------------------------------------------------------------------------------
+interactive_edit_server_advanced() {
+    local ir_file="$1"
+    local cur k label def
+
+    cur="$(ir_get_list_csv "$ir_file" server.listen_on)"
+    prompt_csv_list "Direcciones IPv4 de escucha (listen_on)" "${cur:-any}" is_valid_acl_entry "Entrada inválida" || return 1
+    replace_ir_optlist "$ir_file" "server.listen_on" "$CSV_ITEMS"
+
+    cur="$(ir_get_list_csv "$ir_file" server.listen_on_v6)"
+    prompt_csv_list "Direcciones IPv6 de escucha (listen_on_v6)" "${cur:-none}" is_valid_acl_entry "Entrada inválida" || return 1
+    replace_ir_optlist "$ir_file" "server.listen_on_v6" "$CSV_ITEMS"
+
+    cur="$(ir_get_list_csv "$ir_file" server.allow_transfer)"
+    prompt_csv_list "Servidores autorizados a transferir zonas (allow_transfer)" "${cur:-none}" is_valid_acl_entry "Entrada ACL inválida" || return 1
+    replace_ir_optlist "$ir_file" "server.allow_transfer" "$CSV_ITEMS"
+
+    cur="$(ir_get_opt "$ir_file" server.rate_limit)"
+    while true; do
+        prompt_read "Límite de respuestas por segundo (rate_limit, \"-\" = desactivado)" "${cur:--}" || return 1
+        if [ "$PROMPT_VAL" = "-" ]; then
+            remove_ir_opt "$ir_file" "server.rate_limit"
+            break
+        fi
+        if is_valid_uint "$PROMPT_VAL" && [ "$PROMPT_VAL" -gt 0 ]; then
+            replace_ir_opt "$ir_file" "server.rate_limit" "$PROMPT_VAL"
+            break
+        fi
+        log_warn "Debe ser un entero > 0 o '-'."
+    done
+
+    cur="$(ir_get_opt "$ir_file" server.dnssec_validation)"
+    while true; do
+        prompt_read "Validación DNSSEC (auto | yes | no)" "${cur:-auto}" || return 1
+        case "$PROMPT_VAL" in
+            auto|yes|no) replace_ir_opt "$ir_file" "server.dnssec_validation" "$PROMPT_VAL"; break ;;
+            *) log_warn "Debe ser 'auto', 'yes' o 'no'." ;;
+        esac
+    done
+
+    printf -- '--- Registro SOA ---\n'
+    cur="$(ir_get_opt "$ir_file" soa.email)"
+    prompt_read "Correo SOA (ej. admin@homelab.local o hostmaster)" "${cur:-hostmaster}" || return 1
+    replace_ir_opt "$ir_file" "soa.email" "$PROMPT_VAL"
+
+    cur="$(ir_get_opt "$ir_file" soa.serial)"
+    while true; do
+        prompt_read "Serial SOA (auto = AAAAMMDDNN, o entero fijo)" "${cur:-auto}" || return 1
+        if [ "$PROMPT_VAL" = "auto" ] || is_valid_uint "$PROMPT_VAL"; then
+            replace_ir_opt "$ir_file" "soa.serial" "$PROMPT_VAL"
+            break
+        fi
+        log_warn "Debe ser 'auto' o un entero."
+    done
+
+    for k in refresh retry expire minimum; do
+        case "$k" in
+            refresh) label="Refresh (s)"; def="86400" ;;
+            retry)   label="Retry (s)"; def="7200" ;;
+            expire)  label="Expire (s)"; def="3600000" ;;
+            minimum) label="TTL negativo / minimum (s)"; def="3600" ;;
+        esac
+        cur="$(ir_get_opt "$ir_file" "soa.$k")"
+        while true; do
+            prompt_read "SOA $label" "${cur:-$def}" || return 1
+            if is_valid_uint "$PROMPT_VAL"; then
+                replace_ir_opt "$ir_file" "soa.$k" "$PROMPT_VAL"
+                break
+            fi
+            log_warn "Debe ser un entero."
+        done
+    done
+    return 0
 }
 
 interactive_edit_server() {
     local ir_file="$1"
+    local ask_advanced="${2:-1}"
+    local cur cur_bool new_query
+
     printf '\n--- Opciones del servidor BIND9 ---\n'
-    prompt_csv_list "Forwarders DNS" "1.1.1.1, 8.8.8.8" is_valid_forwarder_ip "IP de forwarder inválida" || return 1
+    printf '(Enter conserva el valor entre corchetes; "-" deja una lista vacía)\n'
+
+    cur="$(ir_get_list_csv "$ir_file" server.forwarders)"
+    prompt_csv_list "Forwarders DNS" "${cur:--}" is_valid_forwarder_ip "IP de forwarder inválida" || return 1
     replace_ir_optlist "$ir_file" "server.forwarders" "$CSV_ITEMS"
 
+    cur="$(ir_get_opt "$ir_file" server.forward_mode)"
     while true; do
-        prompt_read "Modo de forward (first | only)" "first" || return 1
+        prompt_read "Modo de forward (first | only)" "${cur:-first}" || return 1
         case "$PROMPT_VAL" in
             first|only) replace_ir_opt "$ir_file" "server.forward_mode" "$PROMPT_VAL"; break ;;
             *) log_warn "Debe ser 'first' o 'only'." ;;
         esac
     done
 
-    prompt_csv_list "Redes permitidas para consultas (allow_query)" "localhost, 192.168.1.0/24" is_valid_acl_entry "Entrada ACL inválida" || return 1
+    cur="$(ir_get_list_csv "$ir_file" server.allow_query)"
+    prompt_csv_list "Redes permitidas para consultas (allow_query)" "${cur:-localhost}" is_valid_acl_entry "Entrada ACL inválida" || return 1
     replace_ir_optlist "$ir_file" "server.allow_query" "$CSV_ITEMS"
+    new_query="$(sep_to_csv "$CSV_ITEMS")"
 
-    prompt_yes_no "¿Habilitar recursión DNS?" "s" || return 1
+    cur_bool="$(normalize_bool "$(ir_get_opt "$ir_file" server.recursion)" || printf 'true')"
+    prompt_yes_no "¿Habilitar recursión DNS?" "$(bool_to_yn "$cur_bool")" || return 1
     replace_ir_opt "$ir_file" "server.recursion" "$PROMPT_VAL"
     if [ "$PROMPT_VAL" = "true" ]; then
-        prompt_csv_list "Redes permitidas para recursión (allow_recursion)" "localhost, 192.168.1.0/24" is_valid_acl_entry "Entrada ACL inválida" || return 1
+        cur="$(ir_get_list_csv "$ir_file" server.allow_recursion)"
+        prompt_csv_list "Redes permitidas para recursión (allow_recursion)" "${cur:-${new_query:-localhost}}" is_valid_acl_entry "Entrada ACL inválida" || return 1
         replace_ir_optlist "$ir_file" "server.allow_recursion" "$CSV_ITEMS"
     fi
 
-    prompt_yes_no "¿Ocultar versión de BIND9 (seguridad)?" "s" || return 1
+    cur_bool="$(normalize_bool "$(ir_get_opt "$ir_file" server.hide_version)" || printf 'true')"
+    prompt_yes_no "¿Ocultar versión de BIND9 (seguridad)?" "$(bool_to_yn "$cur_bool")" || return 1
     replace_ir_opt "$ir_file" "server.hide_version" "$PROMPT_VAL"
+
+    if [ "$ask_advanced" -eq 1 ]; then
+        prompt_yes_no "¿Editar también opciones avanzadas (listen_on, transferencias, rate_limit, DNSSEC y SOA)?" "n" || return 1
+        if [ "$PROMPT_VAL" = "true" ]; then
+            interactive_edit_server_advanced "$ir_file" || return 1
+        fi
+    fi
     log_ok "Opciones de servidor actualizadas."
+    return 0
 }
 
 print_ir_summary() {
@@ -2705,69 +3603,98 @@ print_ir_summary() {
     awk -F'\037' '
         $1 == "OPT" && $2 == "server.bind_dir" { bind_dir = $3 }
         $1 == "OPTLIST" && $2 == "server.forwarders" { fw = (fw == "" ? $3 : fw ", " $3) }
-        $1 == "ZONE" { z_dom[$2] = $3; z_ptr[$2] = $5; z_cnt++ }
+        $1 == "ZONE" { zo[++nz] = $2; z_dom[$2] = $3; z_ptr[$2] = $5 }
         $1 == "ZONEREC" { z_rcnt[$2]++ }
-        $1 == "REVZONE" { rz_sub[$2] = $3; rz_cnt++ }
+        $1 == "REVZONE" { ro[++nr] = $2; rz_sub[$2] = $3 }
         $1 == "REVREC" { rz_rcnt[$2]++ }
         END {
             printf("Directorio destino: %s\n", (bind_dir == "" ? "/etc/bind" : bind_dir))
             printf("Forwarders:         %s\n", (fw == "" ? "(ninguno)" : fw))
-            printf("Zonas directas:     %d\n", z_cnt + 0)
-            for (i in z_dom) {
-                printf("  - [%s] %s (%d registros, auto_ptr=%s)\n", i, z_dom[i], z_rcnt[i] + 0, (z_ptr[i] == "" ? "false" : z_ptr[i]))
+            printf("Zonas directas:     %d\n", nz + 0)
+            for (i = 1; i <= nz; i++) {
+                id = zo[i]
+                printf("  - [%d] %s (%d registros, auto_ptr=%s)\n", i, z_dom[id], z_rcnt[id] + 0, (z_ptr[id] == "" ? "false" : z_ptr[id]))
             }
-            if (rz_cnt > 0) {
-                printf("Zonas inversas:     %d\n", rz_cnt + 0)
-                for (i in rz_sub) {
-                    printf("  - [%s] %s (%d registros PTR)\n", i, rz_sub[i], rz_rcnt[i] + 0)
+            if (nr > 0) {
+                printf("Zonas inversas:     %d\n", nr)
+                for (i = 1; i <= nr; i++) {
+                    id = ro[i]
+                    printf("  - [%d] %s (%d registros PTR)\n", nz + i, rz_sub[id], rz_rcnt[id] + 0)
                 }
             }
         }
     ' "$ir_file"
 }
 
+# ------------------------------------------------------------------------------
+# Asistente inicial guiado
+# ------------------------------------------------------------------------------
 interactive_wizard_new() {
     local target_file="${1:-}"
+    WIZARD_DONE=0
     if [ -z "$target_file" ]; then
         prompt_read "Archivo donde guardar la configuración (YAML o JSON)" "dns_config.yaml" || return 1
         target_file="$PROMPT_VAL"
     fi
     if [ -e "$target_file" ]; then
-        if ! prompt_yes_no "El archivo '$target_file' ya existe. ¿Sobrescribirlo?" "n" || [ "$PROMPT_VAL" != "true" ]; then
-            return 1
-        fi
+        prompt_yes_no "El archivo '$target_file' ya existe. ¿Sobrescribirlo?" "n" || return 1
+        [ "$PROMPT_VAL" = "true" ] || return 1
     fi
+
+    ensure_detected
+    detect_bind_layout
 
     local ir_file="$WORK_DIR/edit.ir"
     : >"$ir_file"
 
     printf '\n=== Asistente de nueva configuración BIND9 ===\n'
-    prompt_read "Hostname del servidor DNS" "ns1" || return 1
-    local srv_host="$PROMPT_VAL"
-    printf 'OPT%sserver.hostname%s%s\n' "$IR_SEP" "$IR_SEP" "$srv_host" >>"$ir_file"
-    printf 'OPT%sserver.default_ttl%s3600\n' "$IR_SEP" "$IR_SEP" >>"$ir_file"
-    printf 'OPT%sserver.dnssec_validation%sauto\n' "$IR_SEP" "$IR_SEP" >>"$ir_file"
-    printf 'OPT%sserver.bind_dir%s/etc/bind\n' "$IR_SEP" "$IR_SEP" >>"$ir_file"
-    printf 'OPT%sserver.zones_subdir%szones\n' "$IR_SEP" "$IR_SEP" >>"$ir_file"
-    printf 'OPT%sserver.cache_dir%s/var/cache/bind\n' "$IR_SEP" "$IR_SEP" >>"$ir_file"
-    printf 'OPT%sserver.zone_type%smaster\n' "$IR_SEP" "$IR_SEP" >>"$ir_file"
-    printf 'OPT%sserver.service_name%sauto\n' "$IR_SEP" "$IR_SEP" >>"$ir_file"
-    printf 'OPTLIST%sserver.listen_on%sany\n' "$IR_SEP" "$IR_SEP" >>"$ir_file"
-    printf 'OPTLIST%sserver.listen_on_v6%snone\n' "$IR_SEP" "$IR_SEP" >>"$ir_file"
-    printf 'OPTLIST%sserver.allow_transfer%snone\n' "$IR_SEP" "$IR_SEP" >>"$ir_file"
+    printf 'Te iré pidiendo todo lo necesario; Enter acepta el valor entre [corchetes].\n'
+    printf 'Detectado en este equipo: hostname %s, IP %s, red %s\n' \
+        "$DET_HOST" "${DET_IP:-(no detectada)}" "${DET_CIDR:-(no detectada)}"
 
-    interactive_edit_server "$ir_file" || return 1
+    local srv_host
+    while true; do
+        prompt_read "Hostname del servidor DNS" "$DET_HOST" || return 1
+        srv_host="${PROMPT_VAL%.}"
+        is_valid_domain "$srv_host" && break
+        log_warn "Hostname inválido: '$srv_host'"
+    done
+
+    ir_add_opt "$ir_file" server.hostname "$srv_host"
+    ir_add_opt "$ir_file" server.default_ttl 3600
+    ir_add_opt "$ir_file" server.recursion true
+    ir_add_opt "$ir_file" server.forward_mode first
+    ir_add_opt "$ir_file" server.dnssec_validation auto
+    ir_add_opt "$ir_file" server.hide_version true
+    ir_add_opt "$ir_file" server.bind_dir "$LAYOUT_BIND_DIR"
+    ir_add_opt "$ir_file" server.zones_subdir zones
+    ir_add_opt "$ir_file" server.cache_dir "$LAYOUT_CACHE_DIR"
+    ir_add_opt "$ir_file" server.zone_type master
+    ir_add_opt "$ir_file" server.service_name auto
+    ir_add_list "$ir_file" server.listen_on any
+    ir_add_list "$ir_file" server.listen_on_v6 none
+    ir_add_list "$ir_file" server.allow_transfer none
+    ir_add_list "$ir_file" server.forwarders 1.1.1.1 8.8.8.8
+    if [ -n "$DET_CIDR" ]; then
+        ir_add_list "$ir_file" server.allow_query localhost "$DET_CIDR"
+        ir_add_list "$ir_file" server.allow_recursion localhost "$DET_CIDR"
+    else
+        ir_add_list "$ir_file" server.allow_query localhost localnets
+        ir_add_list "$ir_file" server.allow_recursion localhost localnets
+    fi
+
+    interactive_edit_server "$ir_file" 0 || return 1
 
     prompt_read "Correo SOA (ej. admin@homelab.local o hostmaster)" "hostmaster" || return 1
-    printf 'OPT%ssoa.serial%sauto\n' "$IR_SEP" "$IR_SEP" >>"$ir_file"
-    printf 'OPT%ssoa.email%s%s\n' "$IR_SEP" "$IR_SEP" "$PROMPT_VAL" >>"$ir_file"
-    printf 'OPT%ssoa.refresh%s86400\n' "$IR_SEP" "$IR_SEP" >>"$ir_file"
-    printf 'OPT%ssoa.retry%s7200\n' "$IR_SEP" "$IR_SEP" >>"$ir_file"
-    printf 'OPT%ssoa.expire%s3600000\n' "$IR_SEP" "$IR_SEP" >>"$ir_file"
-    printf 'OPT%ssoa.minimum%s3600\n' "$IR_SEP" "$IR_SEP" >>"$ir_file"
+    ir_add_opt "$ir_file" soa.serial auto
+    ir_add_opt "$ir_file" soa.email "$PROMPT_VAL"
+    ir_add_opt "$ir_file" soa.refresh 86400
+    ir_add_opt "$ir_file" soa.retry 7200
+    ir_add_opt "$ir_file" soa.expire 3600000
+    ir_add_opt "$ir_file" soa.minimum 3600
 
     while true; do
-        interactive_add_zone "$ir_file" "$srv_host" || return 1
+        interactive_add_zone "$ir_file" "$srv_host" "$DET_IP" || return 1
         if ! prompt_yes_no "¿Quieres añadir otra zona directa?" "n"; then
             break
         fi
@@ -2778,100 +3705,197 @@ interactive_wizard_new() {
         interactive_add_reverse_or_ptr "$ir_file" || true
     fi
 
-    save_ir_to_config "$ir_file" "$target_file"
+    if ! save_ir_to_config "$ir_file" "$target_file"; then
+        log_warn "La configuración tiene errores (ver arriba). Se guarda como borrador en '$target_file' para que la corrijas desde el menú."
+        write_ir_to_config_file "$ir_file" "$target_file" || return 1
+    fi
     CONFIG_FILE="$target_file"
+    WIZARD_DONE=1
     return 0
 }
 
+# ------------------------------------------------------------------------------
+# Acciones de despliegue desde el menú (aisladas: nunca cierran el asistente)
+# ------------------------------------------------------------------------------
+menu_verify() {
+    local cfg="$1"
+    if run_self -c "$(abs_path "$cfg")" --verify; then
+        log_ok "Servicio y resolución DNS verificados."
+        return 0
+    fi
+    log_warn "Algunas comprobaciones han fallado; revisa los [FAIL] de arriba."
+    return 1
+}
+
+menu_apply() {
+    local target_file="$1"
+    local ir_file="$2"
+    local ask_confirm="${3:-1}"
+    if [ "$ask_confirm" -eq 1 ]; then
+        prompt_yes_no "¿Seguro que deseas aplicar la configuración en el sistema?" "n" || return 1
+        [ "$PROMPT_VAL" = "true" ] || return 1
+    fi
+
+    local sudo_flag="" bind_dir
+    bind_dir="$(ir_get_opt "$ir_file" server.bind_dir)"
+    bind_dir="${bind_dir:-/etc/bind}"
+    if ! is_root && [ ! -w "$bind_dir" ] && [ ! -w "$(dirname "$bind_dir")" ]; then
+        log_warn "Aplicar en '$bind_dir' requiere permisos de root."
+        if ! command -v sudo >/dev/null 2>&1; then
+            log_err "sudo no está disponible: vuelve a abrir el asistente como root."
+            return 1
+        fi
+        prompt_yes_no "¿Re-ejecutar --apply con sudo?" "s" || return 1
+        if [ "$PROMPT_VAL" != "true" ]; then
+            log_warn "Aplicación cancelada."
+            return 1
+        fi
+        sudo_flag="--sudo"
+    fi
+
+    if run_self $sudo_flag -c "$(abs_path "$target_file")" --apply; then
+        prompt_yes_no "¿Comprobar ahora el estado del servicio y la resolución (dig)?" "s" || return 0
+        if [ "$PROMPT_VAL" = "true" ]; then
+            menu_verify "$target_file" || true
+        fi
+        return 0
+    fi
+    log_err "La aplicación ha fallado (diagnóstico arriba). El asistente sigue abierto."
+    return 1
+}
+
+wizard_offer_apply() {
+    local cfg="$1"
+    local ir_file="$2"
+    [ "$SKIP_BIND_CHECK" -eq 0 ] || return 0
+    if [ -n "$(missing_bind_tools)" ]; then
+        log_warn "BIND9 no está instalado en este equipo: no se puede aplicar todavía."
+        log_info "Prepáralo una sola vez con: sudo $(basename "${SELF_PATH:-bind9-gen.sh}") --bootstrap"
+        return 0
+    fi
+    printf '\n'
+    prompt_yes_no "¿Aplicar ahora la configuración en el servidor (--apply)?" "s" || return 0
+    if [ "$PROMPT_VAL" = "true" ]; then
+        menu_apply "$cfg" "$ir_file" 0 || true
+    fi
+    return 0
+}
+
+interactive_tools_hint() {
+    [ "$SKIP_BIND_CHECK" -eq 0 ] || return 0
+    local missing
+    missing="$(missing_bind_tools)"
+    [ -n "$missing" ] || return 0
+    log_warn "BIND9 no está instalado en este equipo (faltan: $missing)."
+    if [ -t 0 ] && [ -t 1 ]; then
+        prompt_yes_no "¿Preparar ahora el servidor (instalar BIND9, cortafuegos y servicio)? Solo hace falta una vez" "s" || return 0
+        if [ "$PROMPT_VAL" = "true" ]; then
+            if is_root; then
+                run_self --bootstrap || log_warn "La preparación no se completó; puedes reintentarla con --bootstrap."
+            else
+                run_self --sudo --bootstrap || log_warn "La preparación no se completó; puedes reintentarla con --bootstrap."
+            fi
+        fi
+    else
+        log_info "Prepáralo una sola vez con: sudo $(basename "${SELF_PATH:-bind9-gen.sh}") --bootstrap"
+    fi
+    return 0
+}
+
+# ------------------------------------------------------------------------------
+# Menú de gestión
+# ------------------------------------------------------------------------------
 interactive_menu_existing() {
     local target_file="$1"
     local ir_file="$WORK_DIR/edit.ir"
-    parse_config_to_ir "$target_file" "$ir_file"
+    local bak="$WORK_DIR/edit.bak"
+
+    if ! parse_config_to_ir "$target_file" "$ir_file"; then
+        log_err "No se pudo leer '$target_file'. Corrige el error indicado arriba."
+        return 1
+    fi
+    if ! validate_config_file "$target_file"; then
+        log_warn "La configuración actual tiene errores: corrígelos desde el menú antes de aplicar."
+    fi
 
     while true; do
         print_ir_summary "$ir_file"
         printf '\n¿Qué deseas hacer con %s?\n' "$target_file"
-        printf '  1) Añadir registro a una zona directa existente\n'
-        printf '  2) Añadir nueva zona directa\n'
-        printf '  3) Añadir zona inversa o registro PTR\n'
-        printf '  4) Modificar opciones del servidor (forwarders / ACLs)\n'
-        printf '  5) Validar configuración (--check)\n'
-        printf '  6) Generar archivos BIND9 en carpeta local (-o)\n'
-        printf '  7) Ver diferencias respecto a /etc/bind (--diff)\n'
-        printf '  8) Aplicar en el servidor (--apply)\n'
-        printf '  0) Salir\n'
+        printf ' Zonas y registros\n'
+        printf '   9) Listar zonas y registros\n'
+        printf '   1) Añadir registro a una zona directa\n'
+        printf '  10) Editar un registro\n'
+        printf '  11) Eliminar un registro\n'
+        printf '   2) Añadir zona directa\n'
+        printf '   3) Añadir zona inversa o registro PTR\n'
+        printf '  12) Editar zona (TTL, auto_ptr, NS)\n'
+        printf '  13) Eliminar zona completa\n'
+        printf ' Servidor\n'
+        printf '   4) Opciones del servidor (forwarders, ACLs, SOA, listen_on, transferencias, rate_limit)\n'
+        printf ' Despliegue\n'
+        printf '   5) Validar configuración (--check)\n'
+        printf '   6) Generar archivos BIND9 en carpeta local (-o)\n'
+        printf '   7) Ver diferencias respecto al sistema (--diff)\n'
+        printf '   8) Aplicar en el servidor (--apply)\n'
+        printf '  14) Comprobar estado y probar resolución (dig)\n'
+        printf '   0) Salir\n'
 
-        local choice=""
         prompt_read "Selecciona una opción" "0" || break
-        choice="$PROMPT_VAL"
+        local choice="$PROMPT_VAL"
+        local edited
 
         case "$choice" in
-            1)
-                local z_cnt
-                z_cnt="$(awk -F'\037' '$1=="ZONE" { c++ } END { print c+0 }' "$ir_file")"
-                if [ "$z_cnt" -eq 0 ]; then
-                    log_warn "No hay zonas directas. Crea una primero con la opción 2."
-                    continue
-                fi
-                local sel_idx="1"
-                if [ "$z_cnt" -gt 1 ]; then
-                    prompt_read "Número de zona [1-$z_cnt]" "1" || continue
-                    sel_idx="$PROMPT_VAL"
-                fi
-                local sel_dom
-                sel_dom="$(awk -F'\037' -v idx="$sel_idx" '$1=="ZONE" && $2==idx { print $3; exit }' "$ir_file")"
-                if [ -z "$sel_dom" ]; then
-                    log_warn "Zona '$sel_idx' no encontrada."
-                    continue
-                fi
-                cp "$ir_file" "$WORK_DIR/edit.bak"
-                if interactive_add_record_to_zone "$ir_file" "$sel_idx" "$sel_dom"; then
-                    save_ir_to_config "$ir_file" "$target_file"
+            1|2|3|4|10|11|12|13)
+                cp "$ir_file" "$bak"
+                edited=1
+                case "$choice" in
+                    1)
+                        local z_cnt
+                        z_cnt="$(ir_count "$ir_file" ZONE)"
+                        if select_zone "$ir_file" fwd "Número de zona [1-$z_cnt]" "1"; then
+                            interactive_add_record_to_zone "$ir_file" "$SEL_IDX" "$SEL_NAME" || edited=0
+                        else
+                            edited=0
+                        fi
+                        ;;
+                    2)
+                        local srv_h
+                        srv_h="$(ir_get_opt "$ir_file" server.hostname)"
+                        ensure_detected
+                        interactive_add_zone "$ir_file" "${srv_h:-ns1}" "$DET_IP" || edited=0
+                        ;;
+                    3)  interactive_add_reverse_or_ptr "$ir_file" || edited=0 ;;
+                    4)  interactive_edit_server "$ir_file" 1 || edited=0 ;;
+                    10) interactive_edit_record "$ir_file" || edited=0 ;;
+                    11) interactive_delete_record "$ir_file" || edited=0 ;;
+                    12) interactive_edit_zone "$ir_file" || edited=0 ;;
+                    13) interactive_delete_zone "$ir_file" || edited=0 ;;
+                esac
+                if [ "$edited" -eq 1 ]; then
+                    commit_ir_change "$ir_file" "$target_file" "$bak" || true
                 else
-                    cp "$WORK_DIR/edit.bak" "$ir_file"
+                    cp "$bak" "$ir_file"
                 fi
                 ;;
-            2)
-                cp "$ir_file" "$WORK_DIR/edit.bak"
-                local srv_h
-                srv_h="$(awk -F'\037' '$1=="OPT" && $2=="server.hostname" { print $3; exit }' "$ir_file")"
-                if interactive_add_zone "$ir_file" "${srv_h:-ns1}"; then
-                    save_ir_to_config "$ir_file" "$target_file"
-                else
-                    cp "$WORK_DIR/edit.bak" "$ir_file"
-                fi
-                ;;
-            3)
-                cp "$ir_file" "$WORK_DIR/edit.bak"
-                if interactive_add_reverse_or_ptr "$ir_file"; then
-                    save_ir_to_config "$ir_file" "$target_file"
-                else
-                    cp "$WORK_DIR/edit.bak" "$ir_file"
-                fi
-                ;;
-            4)
-                cp "$ir_file" "$WORK_DIR/edit.bak"
-                if interactive_edit_server "$ir_file"; then
-                    save_ir_to_config "$ir_file" "$target_file"
-                else
-                    cp "$WORK_DIR/edit.bak" "$ir_file"
-                fi
+            9)
+                print_zone_listing "$ir_file"
                 ;;
             5)
-                run_pipeline "$target_file" "check"
+                run_self -c "$target_file" --check || log_warn "La validación ha fallado (diagnóstico arriba). El asistente sigue abierto."
                 ;;
             6)
                 prompt_read "Directorio de salida" "$OUTPUT_DIR" || continue
                 OUTPUT_DIR="$PROMPT_VAL"
-                run_pipeline "$target_file" "generate"
+                run_self -c "$target_file" -o "$OUTPUT_DIR" || log_warn "La generación ha fallado (diagnóstico arriba). El asistente sigue abierto."
                 ;;
             7)
-                run_pipeline "$target_file" "diff"
+                run_self -c "$target_file" --diff || log_warn "No se pudieron calcular las diferencias (diagnóstico arriba)."
                 ;;
             8)
-                if prompt_yes_no "¿Seguro que deseas aplicar la configuración en el sistema?" "n" && [ "$PROMPT_VAL" = "true" ]; then
-                    run_pipeline "$target_file" "apply"
-                fi
+                menu_apply "$target_file" "$ir_file" 1 || true
+                ;;
+            14)
+                menu_verify "$target_file" || true
                 ;;
             0)
                 break
@@ -2881,44 +3905,39 @@ interactive_menu_existing() {
                 ;;
         esac
     done
+    return 0
 }
 
 run_interactive() {
-    if [ -n "$CONFIG_FILE" ] && [ -f "$CONFIG_FILE" ]; then
-        interactive_menu_existing "$CONFIG_FILE"
-        return 0
-    fi
+    interactive_tools_hint || true
 
-    if [ -n "$CONFIG_FILE" ] && [ ! -e "$CONFIG_FILE" ]; then
-        interactive_wizard_new "$CONFIG_FILE" || return 0
-        interactive_menu_existing "$CONFIG_FILE"
-        return 0
+    if [ -z "$CONFIG_FILE" ]; then
+        CONFIG_FILE="$(default_config_path)"
     fi
 
     printf '=== bind9-gen v%s — Asistente Interactivo ===\n' "$VERSION"
-    printf '  1) Crear nueva configuración desde cero\n'
-    printf '  2) Abrir y editar un archivo existente\n'
-    printf '  0) Salir\n'
-    prompt_read "Selecciona una opción" "1" || return 0
-    case "$PROMPT_VAL" in
-        1)
-            interactive_wizard_new "" || return 0
-            interactive_menu_existing "$CONFIG_FILE"
-            ;;
-        2)
-            prompt_read "Ruta del archivo YAML/JSON existente" "dns_config.yaml" || return 0
-            [ -f "$PROMPT_VAL" ] || die "No se encuentra el archivo: '$PROMPT_VAL'"
-            CONFIG_FILE="$PROMPT_VAL"
-            interactive_menu_existing "$CONFIG_FILE"
-            ;;
-        0)
-            return 0
-            ;;
-        *)
-            die "Opción no válida."
-            ;;
-    esac
+    printf 'Archivo de estado: %s\n' "$CONFIG_FILE"
+
+    if [ -f "$CONFIG_FILE" ]; then
+        interactive_menu_existing "$CONFIG_FILE" || true
+        return 0
+    fi
+    if [ -e "$CONFIG_FILE" ]; then
+        die "'$CONFIG_FILE' existe pero no es un archivo normal."
+    fi
+
+    log_info "Todavía no hay configuración: se inicia el asistente guiado."
+    WIZARD_DONE=0
+    interactive_wizard_new "$CONFIG_FILE" || true
+    if [ "$WIZARD_DONE" -ne 1 ]; then
+        log_warn "Asistente cancelado: no se ha guardado ninguna configuración."
+        return 0
+    fi
+    wizard_offer_apply "$CONFIG_FILE" "$WORK_DIR/edit.ir" || true
+    interactive_menu_existing "$CONFIG_FILE" || true
+    return 0
 }
+
 
 run_pipeline() {
     local cfg="$1"
@@ -2930,7 +3949,7 @@ run_pipeline() {
 
     init_defaults
     local ir_file="$WORK_DIR/config.ir"
-    parse_config_to_ir "$cfg" "$ir_file"
+    parse_config_to_ir "$cfg" "$ir_file" || die "No se pudo interpretar '$cfg'."
     load_ir "$ir_file"
     validate_global_options
 
@@ -2938,6 +3957,9 @@ run_pipeline() {
     generate_all "$stage_bind"
 
     case "$mode" in
+        lint)
+            log_ok "Configuración válida (sintaxis y reglas DNS; sin herramientas BIND9)."
+            ;;
         check)
             validate_with_bind "$stage_bind" 0
             log_ok "Validación completada sin errores."
@@ -2969,18 +3991,915 @@ run_pipeline() {
 }
 
 # ------------------------------------------------------------------------------
+# Detección del sistema y de la red del host
+# ------------------------------------------------------------------------------
+DETECTED=0
+DET_HOST=""
+DET_IP=""
+DET_CIDR=""
+OS_ID=""
+OS_LIKE=""
+OS_NAME=""
+OS_FAMILY="unknown"
+PKG_MGR=""
+LAYOUT_BIND_DIR="/etc/bind"
+LAYOUT_CACHE_DIR="/var/cache/bind"
+
+sanitize_hostname_label() {
+    local h
+    h="$(to_lower "${1:-}")"
+    h="${h%%.*}"
+    h="$(printf '%s' "$h" | tr -c 'a-z0-9-' '-')"
+    while [ "${h#-}" != "$h" ]; do
+        h="${h#-}"
+    done
+    while [ "${h%-}" != "$h" ]; do
+        h="${h%-}"
+    done
+    if [ "${#h}" -gt 63 ]; then
+        h="$(printf '%s' "$h" | cut -c1-63)"
+        while [ "${h%-}" != "$h" ]; do
+            h="${h%-}"
+        done
+    fi
+    if [ -z "$h" ]; then
+        h="ns1"
+    fi
+    printf '%s' "$h"
+}
+
+detect_hostname() {
+    local h=""
+    h="$(hostname -s 2>/dev/null || true)"
+    if [ -z "$h" ]; then
+        h="$(hostname 2>/dev/null || true)"
+    fi
+    if [ -z "$h" ]; then
+        h="$(uname -n 2>/dev/null || true)"
+    fi
+    sanitize_hostname_label "$h"
+}
+
+ipv4_to_int() {
+    local old_ifs="$IFS"
+    IFS='.'
+    # shellcheck disable=SC2086
+    set -- $1
+    IFS="$old_ifs"
+    printf '%s' "$(( (10#$1 << 24) + (10#$2 << 16) + (10#$3 << 8) + 10#$4 ))"
+}
+
+int_to_ipv4() {
+    local n="$1"
+    printf '%s.%s.%s.%s' "$(( (n >> 24) & 255 ))" "$(( (n >> 16) & 255 ))" "$(( (n >> 8) & 255 ))" "$(( n & 255 ))"
+}
+
+ipv4_network_cidr() {
+    local ip="$1"
+    local prefix="$2"
+    local n mask
+    n="$(ipv4_to_int "$ip")"
+    if [ "$prefix" -eq 0 ]; then
+        mask=0
+    else
+        mask=$(( (0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF ))
+    fi
+    printf '%s/%s' "$(int_to_ipv4 $(( n & mask )))" "$prefix"
+}
+
+detect_primary_ipv4() {
+    local addr=""
+    if command -v ip >/dev/null 2>&1; then
+        addr="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit } }' || true)"
+        if [ -z "$addr" ]; then
+            addr="$(ip -4 -o addr show scope global 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "inet") { split($(i + 1), a, "/"); print a[1]; exit } }' || true)"
+        fi
+    fi
+    if [ -z "$addr" ] && command -v hostname >/dev/null 2>&1; then
+        addr="$(hostname -I 2>/dev/null | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $i !~ /^127\./) { print $i; exit } }' || true)"
+    fi
+    if ! is_valid_ipv4 "$addr"; then
+        addr=""
+    fi
+    printf '%s' "$addr"
+}
+
+detect_ipv4_prefix() {
+    local addr="$1"
+    local prefix=""
+    if command -v ip >/dev/null 2>&1; then
+        prefix="$(ip -4 -o addr show 2>/dev/null | awk -v a="$addr" '{ for (i = 1; i < NF; i++) if ($i == "inet") { split($(i + 1), p, "/"); if (p[1] == a) { print p[2]; exit } } }' || true)"
+    fi
+    printf '%s' "$prefix"
+}
+
+detect_network() {
+    DET_HOST="$(detect_hostname)"
+    DET_IP="$(detect_primary_ipv4)"
+    DET_CIDR=""
+    if [ -n "$DET_IP" ]; then
+        local prefix
+        prefix="$(detect_ipv4_prefix "$DET_IP")"
+        if is_valid_uint "$prefix" && [ "$prefix" -ge 8 ] && [ "$prefix" -le 32 ]; then
+            DET_CIDR="$(ipv4_network_cidr "$DET_IP" "$prefix")"
+        fi
+    fi
+    log_debug "Red detectada: hostname=$DET_HOST ip=${DET_IP:-?} red=${DET_CIDR:-?}"
+}
+
+ensure_detected() {
+    if [ "$DETECTED" -eq 1 ]; then
+        return 0
+    fi
+    detect_network
+    DETECTED=1
+}
+
+detect_os() {
+    local f="${BIND9GEN_OS_RELEASE:-/etc/os-release}"
+    OS_ID=""
+    OS_LIKE=""
+    OS_NAME=""
+    if [ -r "$f" ]; then
+        OS_ID="$(awk -F= '$1 == "ID" { v = $2; gsub(/"/, "", v); print tolower(v); exit }' "$f" || true)"
+        OS_LIKE="$(awk -F= '$1 == "ID_LIKE" { v = $2; gsub(/"/, "", v); print tolower(v); exit }' "$f" || true)"
+        OS_NAME="$(awk '/^PRETTY_NAME=/ { sub(/^PRETTY_NAME=/, ""); gsub(/"/, ""); print; exit }' "$f" || true)"
+    fi
+    case " $OS_ID $OS_LIKE " in
+        *" debian "*|*" ubuntu "*)
+            OS_FAMILY="debian"
+            ;;
+        *" rhel "*|*" fedora "*|*" centos "*|*" rocky "*|*" almalinux "*)
+            OS_FAMILY="rhel"
+            ;;
+        *)
+            OS_FAMILY="unknown"
+            if [ -z "${BIND9GEN_OS_RELEASE:-}" ]; then
+                if [ -f /etc/debian_version ]; then
+                    OS_FAMILY="debian"
+                elif [ -f /etc/redhat-release ]; then
+                    OS_FAMILY="rhel"
+                fi
+            fi
+            ;;
+    esac
+
+    PKG_MGR=""
+    case "$OS_FAMILY" in
+        debian)
+            if command -v apt-get >/dev/null 2>&1; then
+                PKG_MGR="apt-get"
+            fi
+            ;;
+        rhel)
+            if command -v dnf >/dev/null 2>&1; then
+                PKG_MGR="dnf"
+            elif command -v yum >/dev/null 2>&1; then
+                PKG_MGR="yum"
+            fi
+            ;;
+    esac
+    if [ -z "$PKG_MGR" ]; then
+        local pm
+        for pm in apt-get dnf yum; do
+            if command -v "$pm" >/dev/null 2>&1; then
+                PKG_MGR="$pm"
+                break
+            fi
+        done
+    fi
+    return 0
+}
+
+detect_bind_layout() {
+    LAYOUT_BIND_DIR="/etc/bind"
+    LAYOUT_CACHE_DIR="/var/cache/bind"
+    detect_os
+    if [ "$OS_FAMILY" = "rhel" ]; then
+        LAYOUT_BIND_DIR="/etc/named"
+        LAYOUT_CACHE_DIR="/var/named"
+    elif [ ! -d /etc/bind ] && [ -d /etc/named ] && [ -f /etc/named.conf ] && [ "$OS_FAMILY" != "debian" ]; then
+        LAYOUT_BIND_DIR="/etc/named"
+        LAYOUT_CACHE_DIR="/var/named"
+    fi
+    return 0
+}
+
+missing_bind_tools() {
+    local out="" t
+    for t in named named-checkconf named-checkzone dig; do
+        if command -v "$t" >/dev/null 2>&1; then
+            continue
+        fi
+        if [ -x "/usr/sbin/$t" ] || [ -x "/usr/bin/$t" ]; then
+            continue
+        fi
+        out="${out:+$out }$t"
+    done
+    printf '%s' "$out"
+}
+
+default_config_path() {
+    if [ -n "${BIND9GEN_CONFIG:-}" ]; then
+        printf '%s' "$BIND9GEN_CONFIG"
+        return 0
+    fi
+    local etc_bind="${BIND9GEN_ETC_DIR:-/etc/bind}"
+    if is_root; then
+        if [ -d "$etc_bind" ]; then
+            printf '%s/bind9-gen.yaml' "${etc_bind%/}"
+            return 0
+        fi
+        if [ -z "${BIND9GEN_ETC_DIR:-}" ] && [ -d /etc/named ]; then
+            printf '/etc/named/bind9-gen.yaml'
+            return 0
+        fi
+    fi
+    printf './dns_config.yaml'
+}
+
+confirm() {
+    local text="$1"
+    local def="${2:-s}"
+    if [ "$ASSUME_YES" -eq 1 ]; then
+        log_info "$text -> sí (--yes)"
+        return 0
+    fi
+    prompt_yes_no "$text" "$def" || return 1
+    [ "$PROMPT_VAL" = "true" ]
+}
+
+ensure_root_or_reexec() {
+    local what="$1"
+    if is_root; then
+        return 0
+    fi
+    local self_name="${SELF_PATH:-bind9-gen.sh}"
+    local cmd_hint="sudo $self_name ${ORIG_ARGS[*]+${ORIG_ARGS[*]}}"
+    if [ -t 0 ] && [ -n "$SELF_PATH" ] && command -v sudo >/dev/null 2>&1; then
+        log_warn "Para $what se necesitan permisos de root."
+        if prompt_yes_no "¿Volver a ejecutar el comando con sudo?" "s" && [ "$PROMPT_VAL" = "true" ]; then
+            exec sudo "$BASH_BIN" "$SELF_PATH" "${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}"
+        fi
+    fi
+    die "Para $what se necesitan permisos de root. Ejecuta: $cmd_hint"
+}
+
+# ------------------------------------------------------------------------------
+# Instalación como comando global (--install)
+# ------------------------------------------------------------------------------
+cmd_install_self() {
+    local target="${BIND9GEN_INSTALL_PATH:-/usr/local/bin/bind9-gen}"
+    [ -n "$SELF_PATH" ] || die "No se puede localizar este script para instalarlo (ejecútalo desde un archivo)."
+    if [ "$SELF_PATH" = "$target" ]; then
+        log_ok "bind9-gen ya está instalado en $target."
+        return 0
+    fi
+    local dir
+    dir="$(dirname "$target")"
+    mkdir -p "$dir" 2>/dev/null || true
+    if [ ! -d "$dir" ] || [ ! -w "$dir" ] || { [ -e "$target" ] && [ ! -w "$target" ]; }; then
+        ensure_root_or_reexec "instalar el comando en '$target'"
+        mkdir -p "$dir"
+    fi
+    if ! install -m 0755 "$SELF_PATH" "$target" 2>/dev/null; then
+        cp "$SELF_PATH" "$target" || die "No se pudo copiar el script a '$target'."
+        chmod 0755 "$target" || die "No se pudieron ajustar los permisos de '$target'."
+    fi
+    log_ok "Instalado como comando global: $target"
+    log_info "A partir de ahora configura el DNS con: sudo $(basename "$target")"
+}
+
+# ------------------------------------------------------------------------------
+# Preparación única del servidor (--bootstrap)
+# ------------------------------------------------------------------------------
+install_bind_packages() {
+    case "$PKG_MGR" in
+        apt-get)
+            DEBIAN_FRONTEND=noninteractive apt-get update -q || return 1
+            if DEBIAN_FRONTEND=noninteractive apt-get install -y -q bind9 bind9-utils dnsutils; then
+                return 0
+            fi
+            log_warn "Reintentando con el paquete bind9-dnsutils..."
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -q bind9 bind9-utils bind9-dnsutils
+            ;;
+        dnf|yum)
+            "$PKG_MGR" install -y bind bind-utils
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+bind_packages_for() {
+    case "$1" in
+        apt-get) printf 'bind9 bind9-utils dnsutils' ;;
+        dnf|yum) printf 'bind bind-utils' ;;
+        *) printf '' ;;
+    esac
+}
+
+bootstrap_packages() {
+    local missing
+    missing="$(missing_bind_tools)"
+    if [ -z "$missing" ]; then
+        log_ok "BIND9 y sus utilidades ya están instalados (named, named-checkconf, named-checkzone, dig)."
+        return 0
+    fi
+    log_warn "Faltan herramientas de BIND9: $missing"
+    [ -n "$PKG_MGR" ] || die "No se encontró apt-get, dnf ni yum: instala BIND9 manualmente y vuelve a ejecutar --bootstrap."
+    local pkgs
+    pkgs="$(bind_packages_for "$PKG_MGR")"
+    if ! confirm "¿Instalar ahora los paquetes ($pkgs) con $PKG_MGR?" "s"; then
+        log_warn "Instalación de paquetes omitida: no podrás validar ni aplicar hasta instalarlos."
+        return 0
+    fi
+    log_info "Instalando $pkgs con $PKG_MGR..."
+    install_bind_packages || die "Falló la instalación de paquetes con $PKG_MGR."
+    missing="$(missing_bind_tools)"
+    [ -z "$missing" ] || die "Siguen faltando herramientas tras la instalación: $missing"
+    log_ok "Paquetes de BIND9 instalados correctamente."
+}
+
+bootstrap_rhel_main_conf() {
+    local main_conf="/etc/named.conf"
+    local dir="/etc/named"
+    if [ -f "$main_conf" ] && grep -q "$dir/named.conf.local" "$main_conf" 2>/dev/null; then
+        log_ok "$main_conf ya incluye la configuración gestionada por bind9-gen."
+        return 0
+    fi
+    if ! confirm "¿Configurar $main_conf para que cargue $dir/named.conf.options y $dir/named.conf.local (se guarda copia del original)?" "s"; then
+        log_warn "$main_conf no se ha modificado: named no cargará las zonas generadas hasta que lo incluyas."
+        return 0
+    fi
+    mkdir -p "$dir/zones"
+    if [ -f "$main_conf" ] && [ ! -f "$main_conf.bind9-gen.orig" ]; then
+        cp -p "$main_conf" "$main_conf.bind9-gen.orig"
+        log_info "Copia del original guardada en $main_conf.bind9-gen.orig"
+    fi
+    if [ ! -f "$dir/named.conf.options" ]; then
+        {
+            printf '// Marcador inicial creado por bind9-gen.sh --bootstrap (se reemplaza en --apply)\n'
+            printf 'options {\n'
+            printf '    directory "/var/named";\n'
+            printf '    listen-on port 53 { any; };\n'
+            printf '    allow-query { localhost; };\n'
+            printf '    recursion yes;\n'
+            printf '    allow-recursion { localhost; };\n'
+            printf '};\n'
+        } >"$dir/named.conf.options"
+    fi
+    if [ ! -f "$dir/named.conf.local" ]; then
+        printf '// Zonas gestionadas por bind9-gen.sh (se reemplaza en --apply)\n' >"$dir/named.conf.local"
+    fi
+    {
+        printf '// Gestionado por bind9-gen.sh --bootstrap (original: %s.bind9-gen.orig)\n' "$main_conf"
+        printf 'include "%s/named.conf.options";\n' "$dir"
+        printf 'include "%s/named.conf.local";\n' "$dir"
+    } >"$main_conf"
+    chown root:named "$main_conf" "$dir/named.conf.options" "$dir/named.conf.local" 2>/dev/null || true
+    chmod 0640 "$main_conf" 2>/dev/null || true
+    chmod 0644 "$dir/named.conf.options" "$dir/named.conf.local" 2>/dev/null || true
+    if command -v restorecon >/dev/null 2>&1; then
+        restorecon -R "$main_conf" "$dir" >/dev/null 2>&1 || true
+    fi
+    log_ok "$main_conf ahora incluye $dir/named.conf.options y $dir/named.conf.local."
+}
+
+bootstrap_firewall() {
+    local ufw_state="" fwd_state=""
+    if command -v ufw >/dev/null 2>&1; then
+        ufw_state="$(LC_ALL=C ufw status 2>/dev/null | awk 'tolower($0) ~ /^status: active/ { print "active"; exit }' || true)"
+    fi
+    if [ "$ufw_state" = "active" ]; then
+        log_info "Cortafuegos ufw activo."
+        if confirm "¿Abrir el puerto 53 (tcp y udp) en ufw?" "s"; then
+            if ufw allow 53/tcp && ufw allow 53/udp; then
+                log_ok "ufw: permitidos 53/tcp y 53/udp."
+            else
+                log_warn "No se pudieron añadir las reglas de ufw para el puerto 53."
+            fi
+        fi
+        return 0
+    fi
+    if command -v firewall-cmd >/dev/null 2>&1; then
+        fwd_state="$(firewall-cmd --state 2>/dev/null || true)"
+    fi
+    if [ "$fwd_state" = "running" ]; then
+        log_info "Cortafuegos firewalld activo."
+        if confirm "¿Abrir el puerto 53 (tcp y udp) en firewalld?" "s"; then
+            if firewall-cmd --permanent --add-port=53/tcp && firewall-cmd --permanent --add-port=53/udp && firewall-cmd --reload; then
+                log_ok "firewalld: permitidos 53/tcp y 53/udp."
+            else
+                log_warn "No se pudieron añadir las reglas de firewalld para el puerto 53."
+            fi
+        fi
+        return 0
+    fi
+    log_info "No hay cortafuegos activo (ufw/firewalld): no es necesario abrir puertos."
+}
+
+systemctl_usable() {
+    command -v systemctl >/dev/null 2>&1 || return 1
+    systemctl list-unit-files >/dev/null 2>&1
+}
+
+bootstrap_service() {
+    SRV_SERVICE_NAME="auto"
+    local svc
+    svc="$(detect_bind_service)"
+    if ! systemctl_usable; then
+        log_warn "systemctl no está disponible: arranca '$svc' manualmente si hace falta."
+        return 0
+    fi
+    local enabled active
+    enabled="$(systemctl is-enabled "$svc" 2>/dev/null || true)"
+    active="$(systemctl is-active "$svc" 2>/dev/null || true)"
+    if [ "$enabled" = "enabled" ] && [ "$active" = "active" ]; then
+        log_ok "Servicio '$svc' ya habilitado y activo."
+        return 0
+    fi
+    log_info "Habilitando y arrancando el servicio '$svc'..."
+    if systemctl enable --now "$svc"; then
+        log_ok "Servicio '$svc' habilitado (systemctl enable) y activo."
+    else
+        log_warn "No se pudo habilitar/arrancar '$svc'. Revisa: journalctl -u $svc"
+    fi
+    return 0
+}
+
+cmd_bootstrap() {
+    printf '\n=== Preparación única del servidor (bootstrap) ===\n'
+    init_defaults
+    detect_os
+    log_info "Sistema detectado: ${OS_NAME:-desconocido} (familia: $OS_FAMILY, gestor de paquetes: ${PKG_MGR:-ninguno})"
+    bootstrap_packages
+    if [ "$OS_FAMILY" = "rhel" ]; then
+        bootstrap_rhel_main_conf
+    fi
+    bootstrap_firewall
+    bootstrap_service
+    log_ok "Preparación completada. Solo es necesario hacerla una vez en esta máquina."
+    return 0
+}
+
+# ------------------------------------------------------------------------------
+# Verificación en vivo (--verify): servicio, puertos y resolución con dig
+# ------------------------------------------------------------------------------
+VERIFY_OK=0
+VERIFY_FAIL=0
+
+verify_ok() {
+    VERIFY_OK=$((VERIFY_OK + 1))
+    printf '  %s[OK]%s   %s\n' "$C_GREEN" "$C_RESET" "$*"
+}
+
+verify_fail() {
+    VERIFY_FAIL=$((VERIFY_FAIL + 1))
+    printf '  %s[FAIL]%s %s\n' "$C_RED" "$C_RESET" "$*"
+}
+
+verify_skip() {
+    printf '  [SKIP] %s\n' "$*"
+}
+
+dig_short() {
+    { dig @"$VERIFY_SERVER" +short +time=2 +tries=1 "$@" </dev/null 2>/dev/null || true; } | awk '!/^;;/ && NF > 0'
+}
+
+one_line() {
+    if [ -z "$1" ]; then
+        printf '(sin respuesta)'
+    else
+        printf '%s' "$1" | awk 'NF > 0 { out = (out == "" ? $0 : out " | " $0) } END { printf("%s", out) }'
+    fi
+}
+
+named_process_running() {
+    if command -v pgrep >/dev/null 2>&1; then
+        if pgrep -x named >/dev/null 2>&1; then
+            return 0
+        fi
+    fi
+    local c comm
+    for c in /proc/[0-9]*/comm; do
+        [ -r "$c" ] || continue
+        comm="$(cat "$c" 2>/dev/null || true)"
+        if [ "$comm" = "named" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+verify_service() {
+    local svc="$1"
+    if systemctl_usable; then
+        local active enabled
+        active="$(systemctl is-active "$svc" 2>/dev/null || true)"
+        enabled="$(systemctl is-enabled "$svc" 2>/dev/null || true)"
+        if [ "$active" = "active" ]; then
+            verify_ok "Servicio '$svc' activo"
+        else
+            verify_fail "Servicio '$svc' no activo (estado: ${active:-desconocido}). Revisa: journalctl -u $svc"
+        fi
+        case "$enabled" in
+            enabled|alias|static)
+                verify_ok "Servicio '$svc' habilitado al arranque ($enabled)"
+                ;;
+            *)
+                verify_fail "Servicio '$svc' no habilitado al arranque (${enabled:-desconocido}). Ejecuta: sudo systemctl enable $svc"
+                ;;
+        esac
+    else
+        if named_process_running; then
+            verify_ok "Proceso named en ejecución (sin systemd)"
+        else
+            verify_fail "No hay ningún proceso named en ejecución"
+        fi
+    fi
+}
+
+verify_ports() {
+    local lines=""
+    if command -v ss >/dev/null 2>&1; then
+        lines="$(ss -lntu 2>/dev/null | awk 'NR > 1 && $5 ~ /[:.]53$/ && $5 !~ /^127\.0\.0\.5[34][:%]/ { print tolower($1) "  " $5 }' | awk '!seen[$0]++' || true)"
+    elif command -v netstat >/dev/null 2>&1; then
+        lines="$(netstat -lntu 2>/dev/null | awk '$4 ~ /[:.]53$/ && $4 !~ /^127\.0\.0\.5[34][:%]/ { print tolower($1) "  " $4 }' | awk '!seen[$0]++' || true)"
+    else
+        lines="$(awk 'FNR > 1 {
+                split($2, a, ":")
+                if (toupper(a[2]) == "0035" && a[1] != "3500007F" && a[1] != "3600007F") {
+                    p = (FILENAME ~ /udp/ ? "udp" : "tcp")
+                    print p "  " FILENAME
+                }
+            }' /proc/net/tcp /proc/net/udp /proc/net/tcp6 /proc/net/udp6 2>/dev/null | awk '!seen[$0]++' || true)"
+    fi
+    if [ -n "$lines" ]; then
+        printf '%s\n' "$lines" | awk '{ print "    " $0 }'
+    fi
+    if printf '%s\n' "$lines" | awk '/^tcp/ { f = 1 } END { exit !f }'; then
+        verify_ok "TCP/53 en escucha"
+    else
+        verify_fail "Ningún proceso escucha en TCP/53"
+    fi
+    if printf '%s\n' "$lines" | awk '/^udp/ { f = 1 } END { exit !f }'; then
+        verify_ok "UDP/53 en escucha"
+    else
+        verify_fail "Ningún proceso escucha en UDP/53"
+    fi
+}
+
+verify_wait_ready() {
+    local probe="" i=0
+    if [ -f "$WORK_DIR/zones.ir" ]; then
+        probe="$(awk -F'\037' 'NF >= 3 { print $3; exit }' "$WORK_DIR/zones.ir" || true)"
+    fi
+    if [ -z "$probe" ] && [ -f "$WORK_DIR/revzones.ir" ]; then
+        local first_subnet
+        first_subnet="$(awk -F'\037' 'NF >= 3 { print $3; exit }' "$WORK_DIR/revzones.ir" || true)"
+        if [ -n "$first_subnet" ]; then
+            probe="$(subnet_to_rev_zone "$first_subnet" 2>/dev/null || true)"
+        fi
+    fi
+    if [ -z "$probe" ]; then
+        return 0
+    fi
+    while [ "$i" -lt 5 ]; do
+        if [ -n "$(dig_short "${probe%.}" SOA)" ]; then
+            return 0
+        fi
+        i=$((i + 1))
+        sleep 1
+    done
+    return 0
+}
+
+owner_query_fqdn() {
+    local name="$1"
+    local domain="${2%.}"
+    local n
+    n="$(normalize_owner_in_zone "$name" "$domain")"
+    case "$n" in
+        @) printf '%s.' "$domain" ;;
+        *.) printf '%s' "$n" ;;
+        *) printf '%s.%s.' "$n" "$domain" ;;
+    esac
+}
+
+target_fqdn() {
+    local val="$1"
+    local domain="${2%.}"
+    local t
+    t="$(normalize_fqdn_target "$val" "$domain")"
+    case "$t" in
+        *.) printf '%s' "$t" ;;
+        *) printf '%s.%s.' "$t" "$domain" ;;
+    esac
+}
+
+answer_matches() {
+    local t="$1"
+    local expected="$2"
+    local ans="$3"
+    [ -n "$ans" ] || return 1
+    printf '%s\n' "$ans" | EXPECTED="$expected" awk -v t="$t" '
+        function ip6norm(a,    pos, left, right, nl, nr, L, R, out, i, g, k, has) {
+            a = tolower(a)
+            pos = index(a, "::")
+            has = (pos > 0)
+            if (has) {
+                left = substr(a, 1, pos - 1)
+                right = substr(a, pos + 2)
+            } else {
+                left = a
+                right = ""
+            }
+            nl = (left == "") ? 0 : split(left, L, ":")
+            nr = (right == "") ? 0 : split(right, R, ":")
+            out = ""
+            k = 0
+            for (i = 1; i <= nl; i++) {
+                g = L[i]; sub(/^0+/, "", g); if (g == "") g = "0"
+                out = out (k++ ? ":" : "") g
+            }
+            if (has) {
+                for (i = 0; i < 8 - nl - nr; i++) out = out (k++ ? ":" : "") "0"
+            }
+            for (i = 1; i <= nr; i++) {
+                g = R[i]; sub(/^0+/, "", g); if (g == "") g = "0"
+                out = out (k++ ? ":" : "") g
+            }
+            return out
+        }
+        function txtnorm(s) {
+            gsub(/" "/, "", s)
+            sub(/^"/, "", s)
+            sub(/"$/, "", s)
+            gsub(/\\"/, "\"", s)
+            return s
+        }
+        BEGIN { e = ENVIRON["EXPECTED"] }
+        {
+            if (t == "AAAA") {
+                if (ip6norm($0) == ip6norm(e)) found = 1
+            } else if (t == "TXT") {
+                if (txtnorm($0) == e) found = 1
+            } else if (tolower($0) == tolower(e)) {
+                found = 1
+            }
+        }
+        END { exit !found }
+    '
+}
+
+check_answer() {
+    local qname="$1"
+    local t="$2"
+    local expected="$3"
+    local ans="$4"
+    if answer_matches "$t" "$expected" "$ans"; then
+        verify_ok "$qname $t -> $expected"
+    else
+        verify_fail "$qname $t: esperado '$expected', obtenido '$(one_line "$ans")'"
+    fi
+}
+
+verify_record() {
+    local domain="$1" name="$2" type="$3" val="$4" prio="$5" weight="$6" port="$7"
+    local t qname expected
+    t="$(to_upper "$type")"
+    qname="$(owner_query_fqdn "$name" "$domain")"
+    case "$t" in
+        A|AAAA|TXT)
+            expected="$val"
+            ;;
+        CNAME|PTR)
+            expected="$(target_fqdn "$val" "$domain")"
+            ;;
+        NS)
+            if [ "$(normalize_owner_in_zone "$name" "$domain")" != "@" ]; then
+                verify_skip "$qname NS (delegación de subzona; no se comprueba)"
+                return 0
+            fi
+            expected="$(target_fqdn "$val" "$domain")"
+            ;;
+        MX)
+            expected="${prio:-10} $(target_fqdn "$val" "$domain")"
+            ;;
+        SRV)
+            expected="${prio:-10} ${weight:-0} ${port} $(target_fqdn "$val" "$domain")"
+            ;;
+        *)
+            verify_skip "$qname $t (tipo no comprobado)"
+            return 0
+            ;;
+    esac
+    check_answer "$qname" "$t" "$expected" "$(dig_short "$qname" "$t")"
+}
+
+verify_forward_zones() {
+    local ptr_file="$WORK_DIR/verify_ptr.txt"
+    [ -f "$ptr_file" ] || : >"$ptr_file"
+    : >"$WORK_DIR/verify_primary.txt"
+    [ -f "$WORK_DIR/zones.ir" ] || return 0
+
+    local primary=""
+    local _ z_idx domain z_ttl auto_ptr
+    while IFS="$IR_SEP" read -r _ z_idx domain z_ttl auto_ptr || [ -n "$z_idx" ]; do
+        [ -n "$domain" ] || continue
+        domain="${domain%.}"
+        if [ -z "$primary" ]; then
+            primary="$domain"
+        fi
+        auto_ptr="$(normalize_bool "${auto_ptr:-false}" || printf 'false')"
+        printf '  Zona %s\n' "$domain"
+
+        local soa
+        soa="$(dig_short "$domain" SOA)"
+        if [ -n "$soa" ]; then
+            verify_ok "$domain SOA (serial $(printf '%s\n' "$soa" | awk 'NR == 1 { print $3 }'))"
+        else
+            verify_fail "$domain SOA sin respuesta: la zona no está cargada o el servidor no responde"
+        fi
+
+        local ns_file="$WORK_DIR/verify_ns_${z_idx}.txt"
+        : >"$ns_file"
+        if [ -f "$WORK_DIR/zonens.ir" ]; then
+            awk -F'\037' -v idx="$z_idx" -v s="$IR_SEP" '$2 == idx { print $3 s $4 }' "$WORK_DIR/zonens.ir" >"$ns_file"
+        fi
+        if [ ! -s "$ns_file" ]; then
+            printf '%s.%s%s\n' "$SRV_HOSTNAME" "$domain" "$IR_SEP" >"$ns_file"
+        fi
+
+        local ns_answer ns_name ns_ip ns_fqdn
+        ns_answer="$(dig_short "$domain" NS)"
+        while IFS="$IR_SEP" read -r ns_name ns_ip || [ -n "$ns_name" ]; do
+            [ -n "$ns_name" ] || continue
+            ns_fqdn="$(owner_to_fqdn "$ns_name" "$domain")"
+            check_answer "$domain." NS "$ns_fqdn" "$ns_answer"
+            if [ -n "$ns_ip" ]; then
+                case "$ns_fqdn" in
+                    *."$domain".|"$domain".)
+                        check_answer "$ns_fqdn" A "$ns_ip" "$(dig_short "$ns_fqdn" A)"
+                        if [ "$auto_ptr" = "true" ]; then
+                            printf '%s|%s\n' "$ns_ip" "$ns_fqdn" >>"$ptr_file"
+                        fi
+                        ;;
+                esac
+            fi
+        done <"$ns_file"
+
+        if [ -f "$WORK_DIR/zonerec.ir" ]; then
+            local rec_file="$WORK_DIR/verify_rec_${z_idx}.txt"
+            awk -F'\037' -v idx="$z_idx" '$2 == idx' "$WORK_DIR/zonerec.ir" >"$rec_file"
+            local r_z r_name r_type r_val r_prio r_weight r_port r_ttl r_ptr rp
+            while IFS="$IR_SEP" read -r _ r_z r_name r_type r_val r_prio r_weight r_port r_ttl r_ptr || [ -n "$r_z" ]; do
+                [ -n "$r_name" ] || continue
+                verify_record "$domain" "$r_name" "$r_type" "$r_val" "$r_prio" "$r_weight" "$r_port"
+                if [ "$(to_upper "$r_type")" = "A" ] && [ "$auto_ptr" = "true" ]; then
+                    rp="$(normalize_bool "${r_ptr:-true}" || printf 'true')"
+                    if [ "$rp" = "true" ]; then
+                        printf '%s|%s\n' "$r_val" "$(owner_to_fqdn "$r_name" "$domain")" >>"$ptr_file"
+                    fi
+                fi
+            done <"$rec_file"
+        fi
+    done <"$WORK_DIR/zones.ir"
+
+    printf '%s\n' "$primary" >"$WORK_DIR/verify_primary.txt"
+}
+
+ptr_matches() {
+    local ip="$1"
+    local ans="$2"
+    local exp_file="$3"
+    [ -n "$ans" ] || return 1
+    ANS="$ans" awk -F'|' -v ip="$ip" '
+        BEGIN {
+            n = split(tolower(ENVIRON["ANS"]), a, "\n")
+            for (i = 1; i <= n; i++) if (a[i] != "") got[a[i]] = 1
+        }
+        $1 == ip && (tolower($2) in got) { found = 1 }
+        END { exit !found }
+    ' "$exp_file"
+}
+
+verify_reverse_zones() {
+    local ptr_file="$WORK_DIR/verify_ptr.txt"
+    [ -f "$ptr_file" ] || : >"$ptr_file"
+    local primary=""
+    if [ -f "$WORK_DIR/verify_primary.txt" ]; then
+        primary="$(awk 'NF > 0 { print; exit }' "$WORK_DIR/verify_primary.txt" || true)"
+    fi
+
+    if [ -f "$WORK_DIR/revzones.ir" ]; then
+        local _ rz_idx subnet rz_ttl rev
+        while IFS="$IR_SEP" read -r _ rz_idx subnet rz_ttl || [ -n "$rz_idx" ]; do
+            [ -n "$subnet" ] || continue
+            rev="$(subnet_to_rev_zone "$subnet")"
+            printf '  Zona inversa %s (%s)\n' "$rev" "$subnet"
+            if [ -n "$(dig_short "$rev" SOA)" ]; then
+                verify_ok "$rev SOA"
+            else
+                verify_fail "$rev SOA sin respuesta: la zona inversa no está cargada"
+            fi
+            if [ -f "$WORK_DIR/revrec.ir" ]; then
+                local rr_file="$WORK_DIR/verify_revrec_${rz_idx}.txt"
+                awk -F'\037' -v idx="$rz_idx" '$2 == idx' "$WORK_DIR/revrec.ir" >"$rr_file"
+                local idx ip val r_ttl fq
+                while IFS="$IR_SEP" read -r _ idx ip val r_ttl || [ -n "$idx" ]; do
+                    [ -n "$ip" ] || continue
+                    if [ -n "$primary" ]; then
+                        fq="$(owner_to_fqdn "$val" "$primary")"
+                    else
+                        fq="$(normalize_fqdn_target "$val")"
+                    fi
+                    printf '%s|%s\n' "$ip" "$fq" >>"$ptr_file"
+                done <"$rr_file"
+            fi
+        done <"$WORK_DIR/revzones.ir"
+    fi
+
+    [ -s "$ptr_file" ] || return 0
+    printf '  Registros PTR (resolución inversa)\n'
+    local ips_file="$WORK_DIR/verify_ptr_ips.txt"
+    awk -F'|' 'NF >= 2 && !seen[$1]++ { print $1 }' "$ptr_file" >"$ips_file"
+    local ip expected ans
+    while IFS= read -r ip || [ -n "$ip" ]; do
+        [ -n "$ip" ] || continue
+        expected="$(awk -F'|' -v ip="$ip" '$1 == ip && !seen[$2]++ { out = (out == "" ? $2 : out " o " $2) } END { print out }' "$ptr_file")"
+        ans="$(dig_short -x "$ip")"
+        if ptr_matches "$ip" "$ans" "$ptr_file"; then
+            verify_ok "-x $ip PTR -> $(printf '%s\n' "$ans" | awk 'NF > 0 { print; exit }')"
+        else
+            verify_fail "-x $ip PTR: esperado '$expected', obtenido '$(one_line "$ans")'"
+        fi
+    done <"$ips_file"
+}
+
+cmd_verify() {
+    local cfg="$1"
+    init_defaults
+    local ir_file="$WORK_DIR/verify.ir"
+    parse_config_to_ir "$cfg" "$ir_file" || die "No se pudo interpretar '$cfg'."
+    load_ir "$ir_file"
+    validate_global_options
+
+    VERIFY_OK=0
+    VERIFY_FAIL=0
+    : >"$WORK_DIR/verify_ptr.txt"
+
+    printf '=== Comprobación en vivo del servidor DNS (%s) ===\n' "$cfg"
+    printf '\n[Servicio]\n'
+    verify_service "$(detect_bind_service)"
+    printf '\n[Puertos en escucha]\n'
+    verify_ports
+    printf '\n[Resolución: dig @%s]\n' "$VERIFY_SERVER"
+    if command -v dig >/dev/null 2>&1; then
+        verify_wait_ready
+        verify_forward_zones
+        verify_reverse_zones
+    else
+        verify_fail "dig no está instalado (paquete dnsutils / bind-utils; ejecuta --bootstrap)"
+    fi
+    printf '\nResultado: %d OK, %d FAIL\n' "$VERIFY_OK" "$VERIFY_FAIL"
+    if [ "$VERIFY_FAIL" -gt 0 ]; then
+        return 1
+    fi
+    return 0
+}
+
+# ------------------------------------------------------------------------------
 # Parseo de argumentos y flujo principal
 # ------------------------------------------------------------------------------
+ORIG_ARGS=()
+
+next_step_hint() {
+    local installed="${BIND9GEN_INSTALL_PATH:-/usr/local/bin/bind9-gen}"
+    if [ -x "$installed" ]; then
+        printf 'sudo %s' "$(basename "$installed")"
+    elif [ -n "$SELF_PATH" ]; then
+        printf 'sudo %s' "$SELF_PATH"
+    else
+        printf 'sudo ./bind9-gen.sh'
+    fi
+}
+
 main() {
     local init_target=""
+    ORIG_ARGS=("$@")
     if [ "$#" -eq 0 ]; then
         MODE="interactive"
+        MODE_EXPLICIT=1
     fi
 
     while [ "$#" -gt 0 ]; do
         case "$1" in
             -i|--interactive)
                 MODE="interactive"
+                MODE_EXPLICIT=1
                 shift
                 ;;
             -c|--config)
@@ -2995,24 +4914,50 @@ main() {
                 ;;
             --check)
                 MODE="check"
+                MODE_EXPLICIT=1
                 shift
                 ;;
             --diff)
                 MODE="diff"
+                MODE_EXPLICIT=1
                 shift
                 ;;
             --apply)
                 MODE="apply"
+                MODE_EXPLICIT=1
+                shift
+                ;;
+            --verify)
+                MODE="verify"
+                MODE_EXPLICIT=1
+                shift
+                ;;
+            --lint)
+                MODE="lint"
+                MODE_EXPLICIT=1
                 shift
                 ;;
             --init)
                 MODE="init"
+                MODE_EXPLICIT=1
                 if [ "$#" -ge 2 ] && [ "${2#-}" = "$2" ]; then
                     init_target="$2"
                     shift 2
                 else
                     shift
                 fi
+                ;;
+            --install)
+                DO_INSTALL=1
+                shift
+                ;;
+            --bootstrap)
+                DO_BOOTSTRAP=1
+                shift
+                ;;
+            -y|--yes)
+                ASSUME_YES=1
+                shift
                 ;;
             --no-backup)
                 NO_BACKUP=1
@@ -3048,6 +4993,23 @@ main() {
         esac
     done
 
+    if [ "$DO_INSTALL" -eq 1 ] || [ "$DO_BOOTSTRAP" -eq 1 ]; then
+        if [ "$DO_BOOTSTRAP" -eq 1 ]; then
+            ensure_root_or_reexec "preparar el servidor (--bootstrap)"
+        fi
+        if [ "$DO_INSTALL" -eq 1 ]; then
+            cmd_install_self
+        fi
+        if [ "$DO_BOOTSTRAP" -eq 1 ]; then
+            cmd_bootstrap
+        fi
+        if [ "$MODE_EXPLICIT" -eq 0 ]; then
+            printf '\n'
+            log_info "Siguiente paso (configuración del DNS, asistente interactivo): $(next_step_hint)"
+            exit 0
+        fi
+    fi
+
     if [ "$MODE" = "init" ]; then
         cmd_init "$init_target"
         exit 0
@@ -3060,8 +5022,17 @@ main() {
         exit 0
     fi
 
-    [ -n "$CONFIG_FILE" ] || die "Debes indicar un archivo de configuración con -c / --config (o usa -i / --init)."
+    if [ -z "$CONFIG_FILE" ]; then
+        CONFIG_FILE="$(default_config_path)"
+        [ -f "$CONFIG_FILE" ] || die "No se indicó -c y no existe el archivo de estado por defecto '$CONFIG_FILE'. Créalo con el asistente: $(basename "${SELF_PATH:-bind9-gen.sh}") -i"
+        log_info "Usando archivo de estado por defecto: $CONFIG_FILE"
+    fi
     [ -f "$CONFIG_FILE" ] || die "No se encuentra el archivo de configuración: '$CONFIG_FILE'"
+
+    if [ "$MODE" = "verify" ]; then
+        cmd_verify "$CONFIG_FILE"
+        exit 0
+    fi
 
     case "$(to_lower "$CONFIG_FILE")" in
         *.json) log_info "Leyendo configuración JSON: $CONFIG_FILE" ;;
@@ -3069,6 +5040,10 @@ main() {
     esac
 
     run_pipeline "$CONFIG_FILE" "$MODE"
+
+    if [ "$MODE" = "apply" ]; then
+        log_info "Comprueba el servicio y la resolución con: $(basename "${SELF_PATH:-bind9-gen.sh}") -c $CONFIG_FILE --verify"
+    fi
 }
 
 main "$@"

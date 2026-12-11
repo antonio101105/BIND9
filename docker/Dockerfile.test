@@ -6,6 +6,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     bind9 \
     bind9-utils \
     dnsutils \
+    iproute2 \
+    procps \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /var/cache/bind /var/backups /run/named \
