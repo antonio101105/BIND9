@@ -158,7 +158,7 @@ run_menu() {
 }
 
 # Entorno limpio: las variables de entorno del script no deben filtrarse a las pruebas
-unset BIND9GEN_CONFIG BIND9GEN_ETC_DIR BIND9GEN_INSTALL_PATH BIND9GEN_OS_RELEASE BIND9GEN_DNS_SERVER 2>/dev/null || true
+unset BIND9GEN_CONFIG BIND9GEN_ETC_DIR BIND9GEN_INSTALL_PATH BIND9GEN_OS_RELEASE BIND9GEN_DNS_SERVER BIND9GEN_CLIENT_NETS 2>/dev/null || true
 export NO_COLOR=1
 
 echo "=== Test 1: --init y generación básica ==="
@@ -446,6 +446,8 @@ assert_file_contains "$AUTO_YAML" "hostname: srv-mock" "Autodetección pre-relle
 assert_yaml_list_has "$AUTO_YAML" "allow_query" "10.77.0.0/24" "Autodetección pre-rellena allow_query con la subred activa"
 assert_yaml_list_has "$AUTO_YAML" "allow_recursion" "10.77.0.0/24" "Autodetección pre-rellena allow_recursion con la subred activa"
 assert_yaml_list_has "$AUTO_YAML" "allow_query" "localhost" "allow_query autodetectado conserva localhost"
+assert_yaml_list_has "$AUTO_YAML" "allow_query" "10.0.0.0/16" "allow_query incluye por defecto la red de clientes 10.0.0.0/16"
+assert_yaml_list_has "$AUTO_YAML" "allow_recursion" "10.0.0.0/16" "allow_recursion incluye por defecto la red de clientes 10.0.0.0/16"
 assert_file_contains "$AUTO_YAML" "name: srv-mock.auto.local" "NS por defecto = hostname detectado + dominio"
 assert_file_contains "$AUTO_YAML" "ip: 10.77.0.5" "IP del NS pre-rellenada con la IPv4 principal detectada"
 assert_yaml_list_has "$AUTO_YAML" "forwarders" "1.1.1.1" "Forwarders por defecto aceptados con Enter"
@@ -1014,6 +1016,46 @@ else
     pass "--verify sin archivo de estado falla de forma controlada"
 fi
 assert_file_contains "$TMP_TEST/out_16c.txt" "Créalo con el asistente: sudo " "La pista para root indica ejecutar el asistente con sudo"
+
+echo "=== Test 17: Redes cliente por defecto configurables (BIND9GEN_CLIENT_NETS) ==="
+# Mismo asistente que el Test 9 (todo con Enter) variando la variable de entorno
+run_wizard_client_nets() {
+    local dir="$1"
+    local out="$2"
+    shift 2
+    mkdir -p "$dir"
+    (
+        cd "$dir"
+        printf '%s\n' "" "" "" "" "" "" "" "" "auto.local" "" "" "" "" "n" "n" "n" "0" |
+            env "$@" PATH="$MOCK_NET:$PATH" "$SCRIPT" -i --skip-bind-check >"$out" 2>&1
+    )
+}
+
+# 17a) Red propia + una inválida + la red detectada repetida (sin duplicados)
+if run_wizard_client_nets "$TMP_TEST/wiz17a" "$TMP_TEST/out_17a.txt" \
+    "BIND9GEN_CLIENT_NETS=192.168.99.0/24, red-mala!, 10.77.0.0/24"; then
+    pass "Asistente con BIND9GEN_CLIENT_NETS propio termina con código 0"
+else
+    fail "Asistente con BIND9GEN_CLIENT_NETS propio falló (ver $TMP_TEST/out_17a.txt)"
+fi
+assert_yaml_list_has "$TMP_TEST/wiz17a/dns_config.yaml" "allow_query" "192.168.99.0/24" "BIND9GEN_CLIENT_NETS añade la red indicada a allow_query"
+assert_yaml_list_has "$TMP_TEST/wiz17a/dns_config.yaml" "allow_recursion" "192.168.99.0/24" "BIND9GEN_CLIENT_NETS añade la red indicada a allow_recursion"
+assert_yaml_list_lacks "$TMP_TEST/wiz17a/dns_config.yaml" "allow_query" "10.0.0.0/16" "Con BIND9GEN_CLIENT_NETS propio no se añade 10.0.0.0/16"
+assert_file_contains "$TMP_TEST/out_17a.txt" "red-mala!" "Una red inválida en BIND9GEN_CLIENT_NETS se avisa y se ignora"
+if [ "$(grep -c -- '    - 10.77.0.0/24' "$TMP_TEST/wiz17a/dns_config.yaml")" = "2" ]; then
+    pass "La red detectada no se duplica aunque también esté en BIND9GEN_CLIENT_NETS"
+else
+    fail "La red detectada aparece duplicada en las ACL"
+fi
+
+# 17b) Variable definida vacía: solo localhost y la red detectada
+if run_wizard_client_nets "$TMP_TEST/wiz17b" "$TMP_TEST/out_17b.txt" "BIND9GEN_CLIENT_NETS="; then
+    pass "Asistente con BIND9GEN_CLIENT_NETS vacío termina con código 0"
+else
+    fail "Asistente con BIND9GEN_CLIENT_NETS vacío falló (ver $TMP_TEST/out_17b.txt)"
+fi
+assert_yaml_list_lacks "$TMP_TEST/wiz17b/dns_config.yaml" "allow_query" "10.0.0.0/16" "BIND9GEN_CLIENT_NETS vacío no añade redes extra"
+assert_yaml_list_has "$TMP_TEST/wiz17b/dns_config.yaml" "allow_query" "10.77.0.0/24" "BIND9GEN_CLIENT_NETS vacío conserva la red detectada"
 
 echo "----------------------------------------------"
 printf 'Resumen: %d pasadas, %d fallidas\n' "$PASS" "$FAIL"

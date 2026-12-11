@@ -19,7 +19,7 @@ git clone https://github.com/antonio101105/BIND9.git && cd BIND9 && sudo ./bind9
 ```bash
 sudo bind9-gen
 ```
-La primera vez se abre el **asistente guiado**: detecta el hostname, la IPv4 principal y la subred del equipo y las propone como valores por defecto (hostname, IP del NS, `allow_query`, `allow_recursion`). Pregunta forwarders, ACLs, correo SOA, dominio, registros y zonas inversas, guarda el estado en `/etc/bind/bind9-gen.yaml` y ofrece **aplicar** y **comprobar la resolución con `dig`** al terminar. Las siguientes veces abre directamente el **menú de gestión**.
+La primera vez se abre el **asistente guiado**: detecta el hostname, la IPv4 principal y la subred del equipo y las propone como valores por defecto (hostname, IP del NS, `allow_query`, `allow_recursion`). En `allow_query` y `allow_recursion` propone `localhost`, la subred detectada y además `10.0.0.0/16`, la red de los clientes que llegan a través del router del laboratorio (configurable con `BIND9GEN_CLIENT_NETS`). Pregunta forwarders, ACLs, correo SOA, dominio, registros y zonas inversas, guarda el estado en `/etc/bind/bind9-gen.yaml` y ofrece **aplicar** y **comprobar la resolución con `dig`** al terminar. Las siguientes veces abre directamente el **menú de gestión**.
 
 ---
 
@@ -137,6 +137,7 @@ Qué hace `--apply` automáticamente:
 | `BIND9GEN_INSTALL_PATH` | Destino de `--install` (por defecto `/usr/local/bin/bind9-gen`) |
 | `BIND9GEN_OS_RELEASE` | Archivo `os-release` alternativo para la detección de la distribución |
 | `BIND9GEN_DNS_SERVER` | Servidor consultado por `--verify` (por defecto `127.0.0.1`) |
+| `BIND9GEN_CLIENT_NETS` | Redes que el asistente añade por defecto a `allow_query` y `allow_recursion`, separadas por comas (por defecto `10.0.0.0/16`; `BIND9GEN_CLIENT_NETS=` no añade ninguna) |
 
 ---
 

@@ -36,6 +36,12 @@ DO_BOOTSTRAP=0
 # Servidor DNS consultado por --verify
 VERIFY_SERVER="${BIND9GEN_DNS_SERVER:-127.0.0.1}"
 
+# Redes cliente que el asistente propone por defecto en allow_query y allow_recursion,
+# además de localhost y la red detectada del equipo. Lista separada por comas; si se
+# define vacía (BIND9GEN_CLIENT_NETS=) no se añade ninguna. 10.0.0.0/16 es la red de
+# los clientes que llegan a través del router del laboratorio.
+CLIENT_NETS_DEFAULT="${BIND9GEN_CLIENT_NETS-10.0.0.0/16}"
+
 # Directorio temporal de trabajo
 WORK_DIR=""
 
@@ -2753,6 +2759,41 @@ prompt_ns_list() {
     done
 }
 
+# ACL por defecto del asistente: localhost, la red detectada (o localnets) y las
+# redes de CLIENT_NETS_DEFAULT, sin duplicados. Elementos separados por \037.
+default_client_acl() {
+    local out="localhost" seen=" localhost " item extra
+    local old_ifs="$IFS"
+    if [ -n "$DET_CIDR" ]; then
+        extra="$DET_CIDR"
+    else
+        extra="localnets"
+    fi
+    extra="$extra,$CLIENT_NETS_DEFAULT"
+    set -f
+    IFS=','
+    # shellcheck disable=SC2086
+    set -- $extra
+    IFS="$old_ifs"
+    set +f
+    for item in "$@"; do
+        item="$(trim_spaces "$item")"
+        if [ -z "$item" ]; then
+            continue
+        fi
+        case "$seen" in
+            *" $item "*) continue ;;
+        esac
+        if ! is_valid_acl_entry "$item"; then
+            log_warn "Red inválida en BIND9GEN_CLIENT_NETS: '$item' (se ignora)"
+            continue
+        fi
+        seen="$seen$item "
+        out="${out}${IR_SEP}${item}"
+    done
+    printf '%s' "$out"
+}
+
 is_valid_forwarder_ip() {
     is_valid_ipv4 "$1" || is_valid_ipv6 "$1"
 }
@@ -3719,13 +3760,10 @@ interactive_wizard_new() {
     ir_add_list "$ir_file" server.listen_on_v6 none
     ir_add_list "$ir_file" server.allow_transfer none
     ir_add_list "$ir_file" server.forwarders 1.1.1.1 8.8.8.8
-    if [ -n "$DET_CIDR" ]; then
-        ir_add_list "$ir_file" server.allow_query localhost "$DET_CIDR"
-        ir_add_list "$ir_file" server.allow_recursion localhost "$DET_CIDR"
-    else
-        ir_add_list "$ir_file" server.allow_query localhost localnets
-        ir_add_list "$ir_file" server.allow_recursion localhost localnets
-    fi
+    local def_acl
+    def_acl="$(default_client_acl)"
+    replace_ir_optlist "$ir_file" server.allow_query "$def_acl"
+    replace_ir_optlist "$ir_file" server.allow_recursion "$def_acl"
 
     interactive_edit_server "$ir_file" 0 || return 1
 
